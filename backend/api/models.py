@@ -1,0 +1,160 @@
+import random
+import string
+from decimal import Decimal
+
+from django.contrib.auth.hashers import check_password, make_password
+from django.db import models
+from django.utils import timezone
+
+
+def generate_company_code() -> str:
+    """Generate a short, easy-to-share company ID like TRK-4821."""
+    for _ in range(25):
+        digits = "".join(random.choices(string.digits, k=4))
+        code = f"TRK-{digits}"
+        if not Company.objects.filter(company_code=code).exists():
+            return code
+    suffix = "".join(random.choices(string.ascii_uppercase + string.digits, k=5))
+    return f"TRK-{suffix}"
+
+
+TRUCK_COLOR_CHOICES = [
+    ("Red", "Red"),
+    ("Blue", "Blue"),
+    ("Yellow", "Yellow"),
+    ("Green", "Green"),
+    ("White", "White"),
+    ("Black", "Black"),
+]
+
+LOG_STATUS_CHOICES = [
+    ("PENDING", "Pending"),
+    ("APPROVED", "Approved"),
+    ("REJECTED", "Rejected"),
+]
+
+
+class Company(models.Model):
+    name = models.CharField(max_length=150)
+    company_code = models.CharField(max_length=16, unique=True, db_index=True, editable=False)
+    is_paid_company = models.BooleanField(
+        default=False,
+        help_text="Toggle ON to remove the free-tier truck limit for this fleet company.",
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        verbose_name_plural = "Companies"
+        ordering = ["-created_at"]
+
+    def save(self, *args, **kwargs):
+        if not self.company_code:
+            self.company_code = generate_company_code()
+        super().save(*args, **kwargs)
+
+    def __str__(self):
+        return f"{self.name} ({self.company_code})"
+
+
+class AdminUser(models.Model):
+    company = models.ForeignKey(Company, on_delete=models.CASCADE, related_name="admins")
+    email = models.EmailField(unique=True, db_index=True)
+    phone = models.CharField(max_length=32, blank=True, default="")
+    pin_hash = models.CharField(max_length=255)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+
+    def set_pin(self, raw_pin: str) -> None:
+        self.pin_hash = make_password(raw_pin)
+
+    def verify_pin(self, raw_pin: str) -> bool:
+        return check_password(raw_pin, self.pin_hash)
+
+    def __str__(self):
+        return f"{self.email} [{self.company.company_code}]"
+
+
+class Truck(models.Model):
+    company = models.ForeignKey(Company, on_delete=models.CASCADE, related_name="trucks")
+    plate_number = models.CharField(max_length=32, db_index=True)
+    color = models.CharField(max_length=20, choices=TRUCK_COLOR_CHOICES, blank=True, null=True)
+    is_assigned = models.BooleanField(default=False)
+    assigned_at = models.DateTimeField(blank=True, null=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        unique_together = ("company", "plate_number")
+        ordering = ["plate_number"]
+
+    def save(self, *args, **kwargs):
+        self.plate_number = self.plate_number.strip().upper()
+        super().save(*args, **kwargs)
+
+    def __str__(self):
+        color_part = f" ({self.color})" if self.color else ""
+        return f"{self.plate_number}{color_part} - {self.company.company_code}"
+
+
+class Driver(models.Model):
+    company = models.ForeignKey(Company, on_delete=models.CASCADE, related_name="drivers")
+    full_name = models.CharField(max_length=150)
+    email = models.EmailField(blank=True, null=True)
+    phone = models.CharField(max_length=32, db_index=True)
+    passcode_hash = models.CharField(max_length=255)
+    assigned_truck = models.OneToOneField(
+        Truck,
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+        related_name="assigned_driver",
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        unique_together = ("company", "phone")
+        ordering = ["full_name"]
+
+    def set_passcode(self, raw_passcode: str) -> None:
+        self.passcode_hash = make_password(raw_passcode)
+
+    def verify_passcode(self, raw_passcode: str) -> bool:
+        return check_password(raw_passcode, self.passcode_hash)
+
+    def __str__(self):
+        return f"{self.full_name} ({self.phone})"
+
+
+class DailyLog(models.Model):
+    company = models.ForeignKey(Company, on_delete=models.CASCADE, related_name="logs")
+    driver = models.ForeignKey(Driver, on_delete=models.CASCADE, related_name="logs")
+    truck = models.ForeignKey(Truck, on_delete=models.CASCADE, related_name="logs")
+    log_date = models.DateField(default=timezone.localdate, db_index=True)
+    revenue_ngn = models.DecimalField(max_digits=12, decimal_places=2, default=Decimal("0.00"))
+    expense_ngn = models.DecimalField(max_digits=12, decimal_places=2, default=Decimal("0.00"))
+    net_profit_ngn = models.DecimalField(max_digits=12, decimal_places=2, default=Decimal("0.00"))
+    notes = models.TextField(blank=True, default="")
+    status = models.CharField(max_length=16, choices=LOG_STATUS_CHOICES, default="PENDING", db_index=True)
+    rejection_reason = models.TextField(blank=True, default="")
+    client_offline_id = models.CharField(max_length=80, blank=True, null=True, unique=True)
+    reviewed_by = models.ForeignKey(
+        AdminUser,
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+        related_name="reviewed_logs",
+    )
+    reviewed_at = models.DateTimeField(blank=True, null=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["-log_date", "-created_at"]
+
+    def save(self, *args, **kwargs):
+        self.net_profit_ngn = (self.revenue_ngn or Decimal("0.00")) - (self.expense_ngn or Decimal("0.00"))
+        super().save(*args, **kwargs)
+
+    def __str__(self):
+        return f"{self.truck.plate_number} | {self.log_date} | {self.status}"

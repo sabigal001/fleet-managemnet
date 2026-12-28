@@ -1,0 +1,629 @@
+"use client";
+
+import React, { useCallback, useEffect, useState } from "react";
+import Link from "next/link";
+import { useRouter } from "next/navigation";
+import {
+  Truck,
+  Copy,
+  Check,
+  FileDown,
+  LogOut,
+  Plus,
+  RotateCcw,
+  Trash2,
+  CheckCircle2,
+  XCircle,
+} from "lucide-react";
+import { apiRequest, clearToken, downloadPdf, getToken } from "@/lib/api";
+import { formatNaira } from "@/lib/format";
+import { TruckBadge } from "@/components/TruckBadge";
+import { StatusBadge } from "@/components/StatusBadge";
+
+interface CompanyInfo {
+  id: number;
+  name: string;
+  company_code: string;
+  is_paid_company: boolean;
+  truck_count?: number;
+}
+
+interface TruckItem {
+  id: number;
+  plate_number: string;
+  color: string | null;
+  is_assigned: boolean;
+  assigned_driver_name: string | null;
+  assigned_driver_phone: string | null;
+}
+
+interface DriverItem {
+  id: number;
+  full_name: string;
+  phone: string;
+  email: string | null;
+  assigned_truck: TruckItem | null;
+}
+
+interface LogItem {
+  id: number;
+  driver_name: string;
+  driver_phone: string;
+  truck: number;
+  plate_number: string;
+  truck_color: string | null;
+  log_date: string;
+  revenue_ngn: string;
+  expense_ngn: string;
+  net_profit_ngn: string;
+  notes: string;
+  status: "PENDING" | "APPROVED" | "REJECTED";
+  rejection_reason: string;
+}
+
+interface Summary {
+  total_revenue: number;
+  total_expenses: number;
+  net_profit: number;
+  pending_count: number;
+  approved_count: number;
+  rejected_count: number;
+  filtered_count: number;
+}
+
+export default function AdminDashboardPage() {
+  const router = useRouter();
+  const [tab, setTab] = useState<"logs" | "fleet" | "drivers">("logs");
+  const [company, setCompany] = useState<CompanyInfo | null>(null);
+  const [freeLimit, setFreeLimit] = useState(2);
+  const [trucks, setTrucks] = useState<TruckItem[]>([]);
+  const [drivers, setDrivers] = useState<DriverItem[]>([]);
+  const [logs, setLogs] = useState<LogItem[]>([]);
+  const [summary, setSummary] = useState<Summary>({
+    total_revenue: 0,
+    total_expenses: 0,
+    net_profit: 0,
+    pending_count: 0,
+    approved_count: 0,
+    rejected_count: 0,
+    filtered_count: 0,
+  });
+
+  // Filters
+  const [statusFilter, setStatusFilter] = useState<string>("ALL");
+  const [rangeFilter, setRangeFilter] = useState<string>("month");
+  const [startDate, setStartDate] = useState("");
+  const [endDate, setEndDate] = useState("");
+  const [truckFilter, setTruckFilter] = useState("");
+
+  // UI state
+  const [copied, setCopied] = useState(false);
+  const [plateInput, setPlateInput] = useState("");
+  const [message, setMessage] = useState<{ text: string; tone: "ok" | "err" } | null>(null);
+  const [rejectTarget, setRejectTarget] = useState<LogItem | null>(null);
+  const [rejectReason, setRejectReason] = useState("");
+  const [exporting, setExporting] = useState(false);
+  const [loading, setLoading] = useState(true);
+
+  const buildQuery = useCallback(() => {
+    const p = new URLSearchParams();
+    if (statusFilter !== "ALL") p.set("status", statusFilter);
+    p.set("range", rangeFilter);
+    if (rangeFilter === "custom") {
+      if (startDate) p.set("start_date", startDate);
+      if (endDate) p.set("end_date", endDate);
+    }
+    if (truckFilter) p.set("truck_id", truckFilter);
+    return p.toString();
+  }, [statusFilter, rangeFilter, startDate, endDate, truckFilter]);
+
+  const loadAll = useCallback(async () => {
+    try {
+      const [meRes, truckRes, driverRes, logRes] = await Promise.all([
+        apiRequest<{ admin: { company: CompanyInfo }; free_tier_max_trucks: number }>("/api/admin/me/", {
+          role: "admin",
+        }),
+        apiRequest<{ trucks: TruckItem[]; is_paid_company: boolean; free_tier_max_trucks: number }>(
+          "/api/admin/trucks/",
+          { role: "admin" }
+        ),
+        apiRequest<{ drivers: DriverItem[] }>("/api/admin/drivers/", { role: "admin" }),
+        apiRequest<{ logs: LogItem[]; summary: Summary }>(`/api/admin/logs/?${buildQuery()}`, {
+          role: "admin",
+        }),
+      ]);
+      setCompany(meRes.admin.company);
+      setFreeLimit(meRes.free_tier_max_trucks);
+      setTrucks(truckRes.trucks);
+      setDrivers(driverRes.drivers);
+      setLogs(logRes.logs);
+      setSummary(logRes.summary);
+    } catch (err) {
+      const status = (err as { status?: number }).status;
+      if (status === 401) {
+        clearToken("admin");
+        router.replace("/admin/login");
+      } else {
+        setMessage({ text: err instanceof Error ? err.message : "Failed to load dashboard.", tone: "err" });
+      }
+    } finally {
+      setLoading(false);
+    }
+  }, [buildQuery, router]);
+
+  useEffect(() => {
+    if (!getToken("admin")) {
+      router.replace("/admin/login");
+      return;
+    }
+    loadAll();
+  }, [loadAll, router]);
+
+  const handleCopyCode = async () => {
+    if (!company) return;
+    await navigator.clipboard.writeText(company.company_code).catch(() => {});
+    setCopied(true);
+    setTimeout(() => setCopied(false), 2000);
+  };
+
+  const handleAddTrucks = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!plateInput.trim()) return;
+    setMessage(null);
+    try {
+      const res = await apiRequest<{ created: TruckItem[]; skipped: string[] }>("/api/admin/trucks/", {
+        method: "POST",
+        role: "admin",
+        body: { plate_numbers: plateInput },
+      });
+      setPlateInput("");
+      const skippedText = res.skipped.length ? ` (skipped duplicates: ${res.skipped.join(", ")})` : "";
+      setMessage({ text: `Added ${res.created.length} truck(s)${skippedText}.`, tone: "ok" });
+      loadAll();
+    } catch (err) {
+      setMessage({ text: err instanceof Error ? err.message : "Could not add trucks.", tone: "err" });
+    }
+  };
+
+  const handleResetTruck = async (id: number) => {
+    try {
+      await apiRequest(`/api/admin/trucks/${id}/reset/`, { method: "POST", role: "admin" });
+      setMessage({ text: "Truck unlocked & driver assignment reset.", tone: "ok" });
+      loadAll();
+    } catch (err) {
+      setMessage({ text: err instanceof Error ? err.message : "Reset failed.", tone: "err" });
+    }
+  };
+
+  const handleDeleteTruck = async (id: number) => {
+    try {
+      await apiRequest(`/api/admin/trucks/${id}/`, { method: "DELETE", role: "admin" });
+      setMessage({ text: "Truck removed from fleet.", tone: "ok" });
+      loadAll();
+    } catch (err) {
+      setMessage({ text: err instanceof Error ? err.message : "Delete failed.", tone: "err" });
+    }
+  };
+
+  const handleReview = async (logId: number, action: "approve" | "reject", reason = "") => {
+    try {
+      await apiRequest(`/api/admin/logs/${logId}/review/`, {
+        method: "POST",
+        role: "admin",
+        body: { action, rejection_reason: reason },
+      });
+      setRejectTarget(null);
+      setRejectReason("");
+      loadAll();
+    } catch (err) {
+      setMessage({ text: err instanceof Error ? err.message : "Action failed.", tone: "err" });
+    }
+  };
+
+  const handleExportPdf = async () => {
+    setExporting(true);
+    try {
+      await downloadPdf(buildQuery());
+    } catch (err) {
+      setMessage({ text: err instanceof Error ? err.message : "PDF export failed.", tone: "err" });
+    } finally {
+      setExporting(false);
+    }
+  };
+
+  if (loading) {
+    return (
+      <div className="min-h-screen bg-black flex items-center justify-center text-sm text-slate-400">
+        Loading FleetLog Admin Console...
+      </div>
+    );
+  }
+
+  return (
+    <div className="min-h-screen bg-black text-slate-50">
+      {/* Header */}
+      <header className="sticky top-0 z-30 glass-header">
+        <div className="max-w-6xl mx-auto px-4 h-16 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <Link href="/" className="w-8 h-8 rounded-lg bg-amber-500 text-black flex items-center justify-center shrink-0">
+              <Truck className="w-5 h-5" />
+            </Link>
+            <div className="min-w-0">
+              <p className="text-sm font-bold text-white truncate">{company?.name}</p>
+              <div className="flex items-center gap-2">
+                {company?.is_paid_company ? (
+                  <span className="text-[10px] font-semibold text-emerald-400">Paid Company</span>
+                ) : (
+                  <span className="text-[10px] font-semibold text-amber-400">
+                    Free Tier (max {freeLimit} trucks) — Upgrade Soon
+                  </span>
+                )}
+              </div>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            {company && (
+              <button
+                type="button"
+                onClick={handleCopyCode}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 text-amber-300 font-mono text-xs font-bold hover:bg-amber-500/20"
+                title="Copy Company ID for drivers"
+              >
+                <span>{company.company_code}</span>
+                {copied ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                clearToken("admin");
+                router.push("/admin/login");
+              }}
+              aria-label="Log out"
+              className="p-2 rounded-lg border border-slate-700 text-slate-300 hover:text-white"
+            >
+              <LogOut className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+      </header>
+
+      <main className="max-w-6xl mx-auto px-4 py-6 space-y-6">
+        {message && (
+          <div
+            className={`p-3 rounded-xl border text-xs flex items-center justify-between gap-2 ${
+              message.tone === "ok"
+                ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-300"
+                : "border-red-500/40 bg-red-500/10 text-red-300"
+            }`}
+          >
+            <span>{message.text}</span>
+            <button type="button" onClick={() => setMessage(null)} className="opacity-70 hover:opacity-100">
+              Dismiss
+            </button>
+          </div>
+        )}
+
+        {/* Auto-Calculator Summary Cards */}
+        <section className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+          <div className="rounded-2xl border border-slate-800 bg-card p-4">
+            <p className="text-[11px] uppercase tracking-wider text-slate-400 font-semibold">Gross Revenue</p>
+            <p className="text-xl sm:text-2xl font-extrabold text-white mt-1 font-mono">
+              {formatNaira(summary.total_revenue)}
+            </p>
+          </div>
+          <div className="rounded-2xl border border-slate-800 bg-card p-4">
+            <p className="text-[11px] uppercase tracking-wider text-slate-400 font-semibold">Fuel / Expenses</p>
+            <p className="text-xl sm:text-2xl font-extrabold text-amber-400 mt-1 font-mono">
+              {formatNaira(summary.total_expenses)}
+            </p>
+          </div>
+          <div className="rounded-2xl border border-slate-800 bg-card p-4">
+            <p className="text-[11px] uppercase tracking-wider text-slate-400 font-semibold">Net Profit</p>
+            <p className="text-xl sm:text-2xl font-extrabold text-emerald-400 mt-1 font-mono">
+              {formatNaira(summary.net_profit)}
+            </p>
+          </div>
+          <div className="rounded-2xl border border-slate-800 bg-card p-4">
+            <p className="text-[11px] uppercase tracking-wider text-slate-400 font-semibold">Log Queue</p>
+            <div className="flex items-center gap-3 mt-1.5 text-xs font-mono font-bold">
+              <span className="text-amber-400">{summary.pending_count} P</span>
+              <span className="text-emerald-400">{summary.approved_count} A</span>
+              <span className="text-red-400">{summary.rejected_count} R</span>
+            </div>
+          </div>
+        </section>
+
+        {/* Navigation Tabs */}
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 pb-3">
+          <div className="flex gap-2">
+            {(
+              [
+                { id: "logs", label: `Daily Logs (${summary.filtered_count})` },
+                { id: "fleet", label: `Fleet Trucks (${trucks.length})` },
+                { id: "drivers", label: `Drivers (${drivers.length})` },
+              ] as const
+            ).map((t) => (
+              <button
+                key={t.id}
+                type="button"
+                onClick={() => setTab(t.id)}
+                className={`px-3.5 py-2 rounded-xl text-xs font-bold transition-colors ${
+                  tab === t.id
+                    ? "bg-amber-500 text-black"
+                    : "bg-card border border-slate-800 text-slate-300 hover:border-slate-600"
+                }`}
+              >
+                {t.label}
+              </button>
+            ))}
+          </div>
+
+          {tab === "logs" && (
+            <button
+              type="button"
+              disabled={exporting}
+              onClick={handleExportPdf}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-black text-xs font-bold disabled:opacity-50"
+            >
+              <FileDown className="w-4 h-4" />
+              <span>{exporting ? "Generating..." : "Export Approved PDF"}</span>
+            </button>
+          )}
+        </div>
+
+        {/* LOGS TAB */}
+        {tab === "logs" && (
+          <div className="space-y-4">
+            <div className="flex flex-wrap items-center gap-2">
+              <select
+                value={statusFilter}
+                onChange={(e) => setStatusFilter(e.target.value)}
+                className="px-3 py-2 rounded-xl bg-card border border-slate-700 text-xs text-white"
+              >
+                <option value="ALL">All Statuses</option>
+                <option value="PENDING">Pending</option>
+                <option value="APPROVED">Approved</option>
+                <option value="REJECTED">Rejected</option>
+              </select>
+
+              <select
+                value={rangeFilter}
+                onChange={(e) => setRangeFilter(e.target.value)}
+                className="px-3 py-2 rounded-xl bg-card border border-slate-700 text-xs text-white"
+              >
+                <option value="today">Today</option>
+                <option value="week">This Week</option>
+                <option value="month">This Month</option>
+                <option value="all">All Time</option>
+                <option value="custom">Custom Date Range</option>
+              </select>
+
+              {rangeFilter === "custom" && (
+                <>
+                  <input
+                    type="date"
+                    value={startDate}
+                    onChange={(e) => setStartDate(e.target.value)}
+                    className="px-3 py-2 rounded-xl bg-card border border-slate-700 text-xs text-white"
+                  />
+                  <input
+                    type="date"
+                    value={endDate}
+                    onChange={(e) => setEndDate(e.target.value)}
+                    className="px-3 py-2 rounded-xl bg-card border border-slate-700 text-xs text-white"
+                  />
+                </>
+              )}
+
+              <select
+                value={truckFilter}
+                onChange={(e) => setTruckFilter(e.target.value)}
+                className="px-3 py-2 rounded-xl bg-card border border-slate-700 text-xs text-white"
+              >
+                <option value="">All Trucks</option>
+                {trucks.map((t) => (
+                  <option key={t.id} value={String(t.id)}>
+                    {t.plate_number} {t.color ? `(${t.color})` : ""}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            {logs.length === 0 ? (
+              <div className="rounded-2xl border border-slate-800 bg-card p-10 text-center text-sm text-slate-400">
+                No driver logs match the selected filters yet.
+              </div>
+            ) : (
+              <div className="space-y-3">
+                {logs.map((log) => (
+                  <div
+                    key={log.id}
+                    className="rounded-2xl border border-slate-800 bg-card p-4 flex flex-col md:flex-row md:items-center justify-between gap-4"
+                  >
+                    <div className="space-y-2 min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <TruckBadge plateNumber={log.plate_number} color={log.truck_color} />
+                        <StatusBadge status={log.status} />
+                        <span className="text-xs font-mono text-slate-400">{log.log_date}</span>
+                      </div>
+                      <p className="text-xs text-slate-300">
+                        Driver: <strong className="text-white">{log.driver_name}</strong> ({log.driver_phone})
+                      </p>
+                      {log.notes && <p className="text-xs text-slate-400">&ldquo;{log.notes}&rdquo;</p>}
+                      {log.rejection_reason && (
+                        <p className="text-xs text-red-400">Reason: {log.rejection_reason}</p>
+                      )}
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-4 shrink-0">
+                      <div className="grid grid-cols-3 gap-3 text-right text-xs font-mono">
+                        <div>
+                          <span className="block text-[10px] text-slate-500 font-sans">Rev</span>
+                          <span className="font-bold text-white">{formatNaira(log.revenue_ngn)}</span>
+                        </div>
+                        <div>
+                          <span className="block text-[10px] text-slate-500 font-sans">Exp</span>
+                          <span className="font-bold text-amber-400">{formatNaira(log.expense_ngn)}</span>
+                        </div>
+                        <div>
+                          <span className="block text-[10px] text-slate-500 font-sans">Profit</span>
+                          <span className="font-bold text-emerald-400">{formatNaira(log.net_profit_ngn)}</span>
+                        </div>
+                      </div>
+
+                      {log.status !== "APPROVED" && (
+                        <button
+                          type="button"
+                          onClick={() => handleReview(log.id, "approve")}
+                          className="inline-flex items-center gap-1 px-3 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-black text-xs font-bold"
+                        >
+                          <CheckCircle2 className="w-3.5 h-3.5" /> Approve
+                        </button>
+                      )}
+                      {log.status !== "REJECTED" && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setRejectTarget(log);
+                            setRejectReason("");
+                          }}
+                          className="inline-flex items-center gap-1 px-3 py-2 rounded-xl border border-red-500/40 bg-red-500/10 text-red-300 hover:bg-red-500/20 text-xs font-bold"
+                        >
+                          <XCircle className="w-3.5 h-3.5" /> Reject
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* FLEET TAB */}
+        {tab === "fleet" && (
+          <div className="space-y-5">
+            <form onSubmit={handleAddTrucks} className="rounded-2xl border border-slate-800 bg-card p-5 space-y-3">
+              <h2 className="text-sm font-bold text-white">Add Truck Plate Numbers (Single or Bulk)</h2>
+              <p className="text-xs text-slate-400">
+                Paste one plate per line or separate with commas (e.g. <span className="font-mono">KJA-482-AA, APP-915-XB</span>).
+              </p>
+              <textarea
+                rows={3}
+                value={plateInput}
+                onChange={(e) => setPlateInput(e.target.value)}
+                placeholder={"KJA-482-AA\nAPP-915-XB"}
+                className="w-full px-3.5 py-2.5 rounded-xl bg-black border border-slate-700 font-mono text-sm text-white placeholder:text-slate-600 focus:border-amber-500 focus:outline-none"
+              />
+              <button
+                type="submit"
+                className="inline-flex items-center gap-1.5 px-5 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-black text-xs font-bold"
+              >
+                <Plus className="w-4 h-4" /> Add Truck(s)
+              </button>
+            </form>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              {trucks.map((t) => (
+                <div
+                  key={t.id}
+                  className="rounded-2xl border border-slate-800 bg-card p-4 flex items-center justify-between gap-3"
+                >
+                  <div className="space-y-1.5 min-w-0">
+                    <TruckBadge plateNumber={t.plate_number} color={t.color} />
+                    <p className="text-xs text-slate-400">
+                      {t.is_assigned
+                        ? `Locked to ${t.assigned_driver_name || "driver"} (${t.assigned_driver_phone || ""})`
+                        : "Unassigned — available for driver claim"}
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    {t.is_assigned && (
+                      <button
+                        type="button"
+                        onClick={() => handleResetTruck(t.id)}
+                        title="Reset driver truck lock"
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-amber-500/40 text-amber-300 text-xs font-semibold hover:bg-amber-500/10"
+                      >
+                        <RotateCcw className="w-3.5 h-3.5" /> Reset
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => handleDeleteTruck(t.id)}
+                      aria-label={`Delete ${t.plate_number}`}
+                      className="p-2 rounded-lg border border-slate-700 text-slate-400 hover:text-red-400 hover:border-red-500/40"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* DRIVERS TAB */}
+        {tab === "drivers" && (
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            {drivers.length === 0 ? (
+              <div className="rounded-2xl border border-slate-800 bg-card p-10 text-center text-sm text-slate-400 md:col-span-2">
+                Share Company ID <strong className="font-mono text-amber-400">{company?.company_code}</strong> with drivers to register.
+              </div>
+            ) : (
+              drivers.map((d) => (
+                <div key={d.id} className="rounded-2xl border border-slate-800 bg-card p-4 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <p className="font-bold text-sm text-white">{d.full_name}</p>
+                    <span className="font-mono text-xs text-slate-400">{d.phone}</span>
+                  </div>
+                  {d.assigned_truck ? (
+                    <TruckBadge plateNumber={d.assigned_truck.plate_number} color={d.assigned_truck.color} />
+                  ) : (
+                    <span className="text-xs text-amber-400">No truck claimed yet</span>
+                  )}
+                </div>
+              ))
+            )}
+          </div>
+        )}
+      </main>
+
+      {/* Reject Reason Modal */}
+      {rejectTarget && (
+        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="w-full max-w-sm rounded-2xl border border-slate-700 bg-surface p-6 space-y-4">
+            <h3 className="font-bold text-base text-white">
+              Reject log for {rejectTarget.plate_number}?
+            </h3>
+            <textarea
+              rows={3}
+              value={rejectReason}
+              onChange={(e) => setRejectReason(e.target.value)}
+              placeholder="Optional rejection reason (e.g. attach fuel receipt)"
+              className="w-full px-3 py-2 rounded-xl bg-black border border-slate-700 text-xs text-white placeholder:text-slate-500 focus:border-red-500 focus:outline-none"
+            />
+            <div className="flex gap-2">
+              <button
+                type="button"
+                onClick={() => handleReview(rejectTarget.id, "reject", rejectReason)}
+                className="flex-1 py-2.5 rounded-xl bg-red-500 hover:bg-red-400 text-black text-xs font-bold"
+              >
+                Confirm Reject
+              </button>
+              <button
+                type="button"
+                onClick={() => setRejectTarget(null)}
+                className="px-4 py-2.5 rounded-xl border border-slate-700 text-xs text-slate-300"
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

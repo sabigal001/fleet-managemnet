@@ -1,0 +1,550 @@
+import json
+import re
+from datetime import date, timedelta
+from decimal import Decimal, InvalidOperation
+
+from django.conf import settings
+from django.db import transaction
+from django.db.models import Count, Sum
+from django.http import HttpResponse
+from django.utils import timezone
+from rest_framework import status
+from rest_framework.decorators import api_view
+from rest_framework.response import Response
+
+from .auth import create_token, require_admin, require_driver
+from .models import (
+    AdminUser,
+    Company,
+    DailyLog,
+    Driver,
+    TRUCK_COLOR_CHOICES,
+    Truck,
+)
+from .paystack_service import handle_paystack_event, verify_paystack_signature
+from .pdf_service import generate_fleet_pdf
+from .serializers import (
+    AdminUserSerializer,
+    DailyLogSerializer,
+    DriverSerializer,
+    TruckSerializer,
+)
+
+VALID_COLORS = {c[0] for c in TRUCK_COLOR_CHOICES}
+PIN_RE = re.compile(r"^\d{4,6}$")
+PASSCODE_RE = re.compile(r"^\d{4}$")
+
+
+def _parse_decimal(value, field_name: str) -> tuple[Decimal | None, str | None]:
+    try:
+        dec = Decimal(str(value))
+    except (InvalidOperation, TypeError, ValueError):
+        return None, f"Invalid number for {field_name}."
+    if dec < 0:
+        return None, f"{field_name} cannot be negative."
+    return dec.quantize(Decimal("0.01")), None
+
+
+def _parse_date(value: str | None) -> date | None:
+    if not value:
+        return None
+    try:
+        return date.fromisoformat(value)
+    except ValueError:
+        return None
+
+
+def _filter_logs(company: Company, params):
+    qs = DailyLog.objects.select_related("driver", "truck").filter(company=company)
+
+    status_filter = (params.get("status") or "").strip().upper()
+    if status_filter in ("PENDING", "APPROVED", "REJECTED"):
+        qs = qs.filter(status=status_filter)
+
+    truck_id = (params.get("truck_id") or "").strip()
+    if truck_id.isdigit():
+        qs = qs.filter(truck_id=int(truck_id))
+
+    today = timezone.localdate()
+    date_range = (params.get("range") or "all").strip().lower()
+    date_label = "All Time"
+
+    if date_range == "today":
+        qs = qs.filter(log_date=today)
+        date_label = f"Today ({today.isoformat()})"
+    elif date_range == "week":
+        start = today - timedelta(days=today.weekday())
+        qs = qs.filter(log_date__gte=start, log_date__lte=today)
+        date_label = f"This Week ({start.isoformat()} to {today.isoformat()})"
+    elif date_range == "month":
+        start = today.replace(day=1)
+        qs = qs.filter(log_date__gte=start, log_date__lte=today)
+        date_label = f"This Month ({start.strftime('%B %Y')})"
+    elif date_range == "custom":
+        start = _parse_date(params.get("start_date"))
+        end = _parse_date(params.get("end_date"))
+        if start:
+            qs = qs.filter(log_date__gte=start)
+        if end:
+            qs = qs.filter(log_date__lte=end)
+        date_label = f"{start.isoformat() if start else 'Start'} to {end.isoformat() if end else 'Today'}"
+
+    return qs, date_label
+
+
+def _compute_summary(qs, company_qs):
+    totals = qs.aggregate(
+        total_revenue=Sum("revenue_ngn"),
+        total_expenses=Sum("expense_ngn"),
+        net_profit=Sum("net_profit_ngn"),
+    )
+    status_counts = company_qs.values("status").annotate(c=Count("id"))
+    counts = {"PENDING": 0, "APPROVED": 0, "REJECTED": 0}
+    for row in status_counts:
+        counts[row["status"]] = row["c"]
+
+    return {
+        "total_revenue": float(totals["total_revenue"] or 0),
+        "total_expenses": float(totals["total_expenses"] or 0),
+        "net_profit": float(totals["net_profit"] or 0),
+        "pending_count": counts["PENDING"],
+        "approved_count": counts["APPROVED"],
+        "rejected_count": counts["REJECTED"],
+        "filtered_count": qs.count(),
+    }
+
+
+@api_view(["GET"])
+def health_check(request):
+    return Response({"status": "ok", "service": "FleetLog Django API"})
+
+
+# =====================================================================
+# ADMIN ENDPOINTS
+# =====================================================================
+
+@api_view(["POST"])
+def admin_register(request):
+    company_name = (request.data.get("company_name") or "").strip()
+    email = (request.data.get("email") or "").strip().lower()
+    phone = (request.data.get("phone") or "").strip()
+    pin = str(request.data.get("pin") or "").strip()
+
+    if not company_name:
+        return Response({"detail": "Company name is required."}, status=status.HTTP_400_BAD_REQUEST)
+    if not email or "@" not in email:
+        return Response({"detail": "A valid email address is required."}, status=status.HTTP_400_BAD_REQUEST)
+    if not PIN_RE.match(pin):
+        return Response({"detail": "Admin PIN must be 4 to 6 digits."}, status=status.HTTP_400_BAD_REQUEST)
+    if AdminUser.objects.filter(email=email).exists():
+        return Response({"detail": "An admin account with this email already exists."}, status=status.HTTP_400_BAD_REQUEST)
+
+    with transaction.atomic():
+        company = Company.objects.create(name=company_name)
+        admin = AdminUser(company=company, email=email, phone=phone)
+        admin.set_pin(pin)
+        admin.save()
+
+    token = create_token("admin", admin.id, company.id)
+    return Response(
+        {
+            "token": token,
+            "admin": AdminUserSerializer(admin).data,
+            "free_tier_max_trucks": settings.FREE_TIER_MAX_TRUCKS,
+        },
+        status=status.HTTP_201_CREATED,
+    )
+
+
+@api_view(["POST"])
+def admin_login(request):
+    email = (request.data.get("email") or "").strip().lower()
+    pin = str(request.data.get("pin") or "").strip()
+
+    admin = AdminUser.objects.select_related("company").filter(email=email).first()
+    if not admin or not admin.verify_pin(pin):
+        return Response({"detail": "Invalid email or Admin PIN."}, status=status.HTTP_401_UNAUTHORIZED)
+
+    token = create_token("admin", admin.id, admin.company_id)
+    return Response(
+        {
+            "token": token,
+            "admin": AdminUserSerializer(admin).data,
+            "free_tier_max_trucks": settings.FREE_TIER_MAX_TRUCKS,
+        }
+    )
+
+
+@api_view(["GET"])
+@require_admin
+def admin_me(request):
+    data = AdminUserSerializer(request.admin_user).data
+    data["company"]["truck_count"] = request.company.trucks.count()
+    return Response(
+        {
+            "admin": data,
+            "free_tier_max_trucks": settings.FREE_TIER_MAX_TRUCKS,
+        }
+    )
+
+
+@api_view(["GET", "POST"])
+@require_admin
+def admin_trucks(request):
+    company = request.company
+    if request.method == "GET":
+        trucks = Truck.objects.select_related("assigned_driver").filter(company=company)
+        return Response(
+            {
+                "trucks": TruckSerializer(trucks, many=True).data,
+                "is_paid_company": company.is_paid_company,
+                "free_tier_max_trucks": settings.FREE_TIER_MAX_TRUCKS,
+            }
+        )
+
+    # POST: accept single `plate_number` or bulk `plate_numbers` (comma/newline string or list)
+    raw_plates = []
+    if request.data.get("plate_number"):
+        raw_plates.append(str(request.data.get("plate_number")))
+    bulk = request.data.get("plate_numbers")
+    if isinstance(bulk, str):
+        raw_plates.extend(re.split(r"[\n,;]+", bulk))
+    elif isinstance(bulk, list):
+        raw_plates.extend(str(p) for p in bulk)
+
+    cleaned = []
+    seen = set()
+    for p in raw_plates:
+        norm = p.strip().upper()
+        if norm and norm not in seen:
+            seen.add(norm)
+            cleaned.append(norm)
+
+    if not cleaned:
+        return Response({"detail": "Please provide at least one plate number."}, status=status.HTTP_400_BAD_REQUEST)
+
+    existing_count = company.trucks.count()
+    existing_plates = set(company.trucks.values_list("plate_number", flat=True))
+    new_plates = [p for p in cleaned if p not in existing_plates]
+
+    if not company.is_paid_company and (existing_count + len(new_plates)) > settings.FREE_TIER_MAX_TRUCKS:
+        return Response(
+            {
+                "detail": (
+                    f"Free tier allows up to {settings.FREE_TIER_MAX_TRUCKS} trucks. "
+                    f"You currently have {existing_count}. Contact support to activate a Paid Company account."
+                ),
+                "code": "FREE_TIER_LIMIT",
+            },
+            status=status.HTTP_403_FORBIDDEN,
+        )
+
+    created = []
+    for plate in new_plates:
+        created.append(Truck.objects.create(company=company, plate_number=plate, is_assigned=False, color=None))
+
+    skipped = [p for p in cleaned if p in existing_plates]
+    return Response(
+        {
+            "created": TruckSerializer(created, many=True).data,
+            "skipped": skipped,
+        },
+        status=status.HTTP_201_CREATED,
+    )
+
+
+@api_view(["POST"])
+@require_admin
+def admin_reset_truck(request, truck_id: int):
+    truck = Truck.objects.filter(id=truck_id, company=request.company).first()
+    if not truck:
+        return Response({"detail": "Truck not found."}, status=status.HTTP_404_NOT_FOUND)
+
+    with transaction.atomic():
+        driver = Driver.objects.filter(assigned_truck=truck).first()
+        if driver:
+            driver.assigned_truck = None
+            driver.save(update_fields=["assigned_truck"])
+        truck.is_assigned = False
+        truck.color = None
+        truck.assigned_at = None
+        truck.save(update_fields=["is_assigned", "color", "assigned_at"])
+
+    return Response({"truck": TruckSerializer(truck).data, "detail": "Truck assignment reset successfully."})
+
+
+@api_view(["DELETE"])
+@require_admin
+def admin_delete_truck(request, truck_id: int):
+    truck = Truck.objects.filter(id=truck_id, company=request.company).first()
+    if not truck:
+        return Response({"detail": "Truck not found."}, status=status.HTTP_404_NOT_FOUND)
+    truck.delete()
+    return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+@api_view(["GET"])
+@require_admin
+def admin_drivers(request):
+    drivers = Driver.objects.select_related("assigned_truck", "company").filter(company=request.company)
+    return Response({"drivers": DriverSerializer(drivers, many=True).data})
+
+
+@api_view(["GET"])
+@require_admin
+def admin_logs(request):
+    company = request.company
+    filtered_qs, date_label = _filter_logs(company, request.query_params)
+    all_company_qs = DailyLog.objects.filter(company=company)
+    summary = _compute_summary(filtered_qs, all_company_qs)
+
+    return Response(
+        {
+            "logs": DailyLogSerializer(filtered_qs[:200], many=True).data,
+            "summary": summary,
+            "date_label": date_label,
+        }
+    )
+
+
+@api_view(["POST"])
+@require_admin
+def admin_review_log(request, log_id: int):
+    log = DailyLog.objects.select_related("driver", "truck").filter(id=log_id, company=request.company).first()
+    if not log:
+        return Response({"detail": "Log not found."}, status=status.HTTP_404_NOT_FOUND)
+
+    action = (request.data.get("action") or "").strip().lower()
+    if action not in ("approve", "reject"):
+        return Response({"detail": "Action must be 'approve' or 'reject'."}, status=status.HTTP_400_BAD_REQUEST)
+
+    log.status = "APPROVED" if action == "approve" else "REJECTED"
+    log.rejection_reason = (request.data.get("rejection_reason") or "").strip() if action == "reject" else ""
+    log.reviewed_by = request.admin_user
+    log.reviewed_at = timezone.now()
+    log.save(update_fields=["status", "rejection_reason", "reviewed_by", "reviewed_at", "updated_at"])
+
+    return Response({"log": DailyLogSerializer(log).data})
+
+
+@api_view(["GET"])
+@require_admin
+def admin_export_pdf(request):
+    company = request.company
+    params = request.query_params.copy()
+    params["status"] = "APPROVED"
+    approved_qs, date_label = _filter_logs(company, params)
+    summary = _compute_summary(approved_qs, DailyLog.objects.filter(company=company))
+
+    pdf_bytes = generate_fleet_pdf(company, list(approved_qs[:500]), summary, date_label)
+    filename = f"fleetlog-{company.company_code.lower()}-{timezone.localdate().isoformat()}.pdf"
+    response = HttpResponse(pdf_bytes, content_type="application/pdf")
+    response["Content-Disposition"] = f'attachment; filename="{filename}"'
+    return response
+
+
+@api_view(["POST"])
+def paystack_webhook(request):
+    sig = request.headers.get("x-paystack-signature", "")
+    if not verify_paystack_signature(request.body, sig):
+        return Response({"detail": "Invalid or unconfigured Paystack signature."}, status=status.HTTP_401_UNAUTHORIZED)
+    try:
+        payload = json.loads(request.body.decode("utf-8"))
+    except ValueError:
+        return Response({"detail": "Invalid JSON payload."}, status=status.HTTP_400_BAD_REQUEST)
+
+    ok, msg = handle_paystack_event(payload)
+    return Response({"ok": ok, "message": msg}, status=status.HTTP_200_OK if ok else status.HTTP_400_BAD_REQUEST)
+
+
+# =====================================================================
+# DRIVER ENDPOINTS
+# =====================================================================
+
+@api_view(["POST"])
+def driver_register(request):
+    company_code = (request.data.get("company_code") or "").strip().upper()
+    full_name = (request.data.get("full_name") or "").strip()
+    email = (request.data.get("email") or "").strip().lower() or None
+    phone = (request.data.get("phone") or "").strip()
+    passcode = str(request.data.get("passcode") or "").strip()
+
+    company = Company.objects.filter(company_code=company_code).first()
+    if not company:
+        return Response({"detail": "Company ID not found. Please check with your Fleet Admin."}, status=status.HTTP_404_NOT_FOUND)
+    if not full_name:
+        return Response({"detail": "Full name is required."}, status=status.HTTP_400_BAD_REQUEST)
+    if not phone:
+        return Response({"detail": "Phone number is required."}, status=status.HTTP_400_BAD_REQUEST)
+    if not PASSCODE_RE.match(passcode):
+        return Response({"detail": "Driver passcode must be exactly 4 digits."}, status=status.HTTP_400_BAD_REQUEST)
+    if Driver.objects.filter(company=company, phone=phone).exists():
+        return Response({"detail": "A driver with this phone number is already registered in this company."}, status=status.HTTP_400_BAD_REQUEST)
+
+    driver = Driver(company=company, full_name=full_name, email=email, phone=phone)
+    driver.set_passcode(passcode)
+    driver.save()
+
+    token = create_token("driver", driver.id, company.id)
+    return Response({"token": token, "driver": DriverSerializer(driver).data}, status=status.HTTP_201_CREATED)
+
+
+@api_view(["POST"])
+def driver_login(request):
+    company_code = (request.data.get("company_code") or "").strip().upper()
+    phone = (request.data.get("phone") or "").strip()
+    passcode = str(request.data.get("passcode") or "").strip()
+
+    company = Company.objects.filter(company_code=company_code).first()
+    if not company:
+        return Response({"detail": "Company ID not found."}, status=status.HTTP_404_NOT_FOUND)
+
+    driver = (
+        Driver.objects.select_related("company", "assigned_truck")
+        .filter(company=company, phone=phone)
+        .first()
+    )
+    if not driver or not driver.verify_passcode(passcode):
+        return Response({"detail": "Invalid phone number or 4-digit passcode."}, status=status.HTTP_401_UNAUTHORIZED)
+
+    token = create_token("driver", driver.id, company.id)
+    return Response({"token": token, "driver": DriverSerializer(driver).data})
+
+
+@api_view(["GET"])
+@require_driver
+def driver_me(request):
+    return Response({"driver": DriverSerializer(request.driver_user).data})
+
+
+@api_view(["GET"])
+@require_driver
+def driver_unassigned_trucks(request):
+    trucks = Truck.objects.filter(company=request.company, is_assigned=False).order_by("plate_number")
+    return Response(
+        {
+            "trucks": TruckSerializer(trucks, many=True).data,
+            "colors": [c[0] for c in TRUCK_COLOR_CHOICES],
+        }
+    )
+
+
+@api_view(["POST"])
+@require_driver
+def driver_claim_truck(request):
+    driver = request.driver_user
+    if driver.assigned_truck_id is not None:
+        return Response(
+            {"detail": "You have already claimed a truck. Only a Fleet Admin can reset this."},
+            status=status.HTTP_409_CONFLICT,
+        )
+
+    truck_id = request.data.get("truck_id")
+    color = (request.data.get("color") or "").strip().title()
+    if color not in VALID_COLORS:
+        return Response({"detail": "Please select a valid truck color."}, status=status.HTTP_400_BAD_REQUEST)
+
+    with transaction.atomic():
+        truck = (
+            Truck.objects.select_for_update()
+            .filter(id=truck_id, company=request.company, is_assigned=False)
+            .first()
+        )
+        if not truck:
+            return Response(
+                {"detail": "This truck is no longer available. Please pick another unassigned truck."},
+                status=status.HTTP_409_CONFLICT,
+            )
+
+        truck.color = color
+        truck.is_assigned = True
+        truck.assigned_at = timezone.now()
+        truck.save(update_fields=["color", "is_assigned", "assigned_at"])
+
+        driver.assigned_truck = truck
+        driver.save(update_fields=["assigned_truck"])
+
+    return Response({"driver": DriverSerializer(driver).data})
+
+
+def _create_single_driver_log(driver: Driver, payload: dict) -> tuple[DailyLog | None, str | None, bool]:
+    """
+    Create a log idempotently using client_offline_id.
+    Returns (log, error_message, created_flag).
+    """
+    if not driver.assigned_truck_id:
+        return None, "You must claim your truck before submitting daily logs.", False
+
+    offline_id = (payload.get("client_offline_id") or "").strip() or None
+    if offline_id:
+        existing = DailyLog.objects.filter(client_offline_id=offline_id, driver=driver).first()
+        if existing:
+            return existing, None, False
+
+    revenue, err = _parse_decimal(payload.get("revenue_ngn"), "Revenue")
+    if err:
+        return None, err, False
+
+    expense, err = _parse_decimal(payload.get("expense_ngn", 0), "Fuel / Expenses")
+    if err:
+        return None, err, False
+
+    log_date = _parse_date(payload.get("log_date")) or timezone.localdate()
+    notes = (payload.get("notes") or "").strip()
+
+    log = DailyLog.objects.create(
+        company=driver.company,
+        driver=driver,
+        truck=driver.assigned_truck,
+        log_date=log_date,
+        revenue_ngn=revenue,
+        expense_ngn=expense,
+        notes=notes,
+        status="PENDING",
+        client_offline_id=offline_id,
+    )
+    return log, None, True
+
+
+@api_view(["GET", "POST"])
+@require_driver
+def driver_logs(request):
+    driver = request.driver_user
+    if request.method == "GET":
+        logs = DailyLog.objects.select_related("driver", "truck").filter(driver=driver)[:60]
+        return Response({"logs": DailyLogSerializer(logs, many=True).data})
+
+    log, err, created = _create_single_driver_log(driver, request.data)
+    if err:
+        return Response({"detail": err}, status=status.HTTP_400_BAD_REQUEST)
+    return Response(
+        {"log": DailyLogSerializer(log).data, "duplicate_ignored": not created},
+        status=status.HTTP_201_CREATED if created else status.HTTP_200_OK,
+    )
+
+
+@api_view(["POST"])
+@require_driver
+def driver_sync_logs(request):
+    driver = request.driver_user
+    items = request.data.get("logs")
+    if not isinstance(items, list):
+        return Response({"detail": "Expected a 'logs' list."}, status=status.HTTP_400_BAD_REQUEST)
+
+    synced = []
+    errors = []
+    for item in items:
+        log, err, _created = _create_single_driver_log(driver, item or {})
+        if err:
+            errors.append({"client_offline_id": (item or {}).get("client_offline_id"), "detail": err})
+        elif log:
+            synced.append(log)
+
+    return Response(
+        {
+            "synced_count": len(synced),
+            "synced_offline_ids": [l.client_offline_id for l in synced if l.client_offline_id],
+            "logs": DailyLogSerializer(synced, many=True).data,
+            "errors": errors,
+        }
+    )
