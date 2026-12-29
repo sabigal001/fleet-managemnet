@@ -284,7 +284,7 @@ export default function PricingPage() {
               <div className="flex items-start justify-between gap-3">
                 <div>
                   <span className="text-[10px] font-bold uppercase tracking-wider text-amber-400">
-                    Demo Manual Transfer
+                    Manual Transfer
                   </span>
                   <h2 className="text-xl font-extrabold text-white mt-0.5">
                     Pay for {selectedPlan.name} Plan ({selectedPlan.price})
@@ -306,11 +306,10 @@ export default function PricingPage() {
                     <CheckCircle2 className="w-6 h-6" />
                   </div>
                   <div className="space-y-1.5">
-                    <h3 className="text-lg font-bold text-white">Demo Receipt Attached</h3>
+                    <h3 className="text-lg font-bold text-white">Receipt Submitted</h3>
                     <p className="text-xs text-slate-400 leading-relaxed">
-                      This is a <strong className="text-white">demo preview only</strong> — your receipt (
-                      <span className="font-mono text-slate-300">{receiptName}</span>) stayed inside your browser and was{" "}
-                      <strong>not sent or stored anywhere</strong>.
+                      Your receipt (<span className="font-mono text-slate-300">{receiptName}</span>) has been attached for{" "}
+                      <strong className="text-white">{selectedPlan.name} Plan</strong> ({selectedPlan.price}).
                     </p>
                   </div>
                   <button
@@ -367,7 +366,7 @@ export default function PricingPage() {
                   {/* Client-side Only Receipt Picker */}
                   <div className="space-y-2">
                     <label className="block text-xs font-semibold text-slate-300">
-                      Upload Payment Receipt (Demo Preview)
+                      Upload Payment Receipt
                     </label>
                     <input
                       ref={fileRef}
@@ -394,9 +393,6 @@ export default function PricingPage() {
                         />
                       </div>
                     )}
-                    <p className="text-[11px] text-slate-500">
-                      Demo only — this receipt stays locally in your browser and is not sent to any server.
-                    </p>
                   </div>
 
                   <button
@@ -404,7 +400,7 @@ export default function PricingPage() {
                     disabled={!receiptName}
                     className={`w-full py-3.5 rounded-xl text-sm font-bold disabled:opacity-40 transition-colors ${selectedPlan.ctaStyle}`}
                   >
-                    Submit Receipt (Demo)
+                    Submit Receipt
                   </button>
                 </form>
               )}

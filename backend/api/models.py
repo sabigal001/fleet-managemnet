@@ -1,5 +1,4 @@
-import random
-import string
+import secrets
 from decimal import Decimal
 
 from django.contrib.auth.hashers import check_password, make_password
@@ -8,14 +7,17 @@ from django.utils import timezone
 
 
 def generate_company_code() -> str:
-    """Generate a short, easy-to-share company ID like TRK-4821."""
-    for _ in range(25):
-        digits = "".join(random.choices(string.digits, k=4))
-        code = f"TRK-{digits}"
+    """Generate a unique random 3-letter prefix + 4-digit company ID (e.g. KXP-8392)."""
+    letters = "ABCDEFGHJKLMNPQRSTUVWXYZ"  # excludes ambiguous I/O
+    for _ in range(50):
+        prefix = "".join(secrets.choice(letters) for _ in range(3))
+        digits = f"{secrets.randbelow(10000):04d}"
+        code = f"{prefix}-{digits}"
         if not Company.objects.filter(company_code=code).exists():
             return code
-    suffix = "".join(random.choices(string.ascii_uppercase + string.digits, k=5))
-    return f"TRK-{suffix}"
+    prefix = "".join(secrets.choice(letters) for _ in range(4))
+    digits = f"{secrets.randbelow(100000):05d}"
+    return f"{prefix}-{digits}"
 
 
 TRUCK_COLOR_CHOICES = [
