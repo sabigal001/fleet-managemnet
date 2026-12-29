@@ -35,6 +35,21 @@ export interface ApiError extends Error {
   code?: string;
 }
 
+const FRIENDLY_NETWORK_ERROR =
+  "Network error — please check your internet connection and try again.";
+
+function isNetworkFailure(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  const msg = err.message.toLowerCase();
+  return (
+    err.name === "TypeError" ||
+    msg.includes("failed to fetch") ||
+    msg.includes("networkerror") ||
+    msg.includes("load failed") ||
+    msg.includes("network request failed")
+  );
+}
+
 export async function apiRequest<T>(
   path: string,
   options: {
@@ -51,11 +66,16 @@ export async function apiRequest<T>(
     if (tok) headers.Authorization = `Bearer ${tok}`;
   }
 
-  const res = await fetch(`${API_BASE}${path}`, {
-    method: options.method || "GET",
-    headers,
-    body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
-  });
+  let res: Response;
+  try {
+    res = await fetch(`${API_BASE}${path}`, {
+      method: options.method || "GET",
+      headers,
+      body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+    });
+  } catch (err) {
+    throw new Error(isNetworkFailure(err) ? FRIENDLY_NETWORK_ERROR : "Could not reach server. Please try again.");
+  }
 
   if (res.status === 204) {
     return undefined as T;
@@ -80,11 +100,16 @@ export async function apiUpload<T>(
   const tok = getToken(role);
   if (tok) headers.Authorization = `Bearer ${tok}`;
 
-  const res = await fetch(`${API_BASE}${path}`, {
-    method: "POST",
-    headers,
-    body: formData,
-  });
+  let res: Response;
+  try {
+    res = await fetch(`${API_BASE}${path}`, {
+      method: "POST",
+      headers,
+      body: formData,
+    });
+  } catch (err) {
+    throw new Error(isNetworkFailure(err) ? FRIENDLY_NETWORK_ERROR : "Upload failed due to a connection issue.");
+  }
 
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
@@ -98,9 +123,14 @@ export async function apiUpload<T>(
 
 export async function downloadPdf(queryString: string): Promise<void> {
   const tok = getToken("admin");
-  const res = await fetch(`${API_BASE}/api/admin/logs/export-pdf/?${queryString}`, {
-    headers: tok ? { Authorization: `Bearer ${tok}` } : {},
-  });
+  let res: Response;
+  try {
+    res = await fetch(`${API_BASE}/api/admin/logs/export-pdf/?${queryString}`, {
+      headers: tok ? { Authorization: `Bearer ${tok}` } : {},
+    });
+  } catch (err) {
+    throw new Error(isNetworkFailure(err) ? FRIENDLY_NETWORK_ERROR : "Could not download PDF report.");
+  }
   if (!res.ok) {
     throw new Error("Could not generate PDF report.");
   }

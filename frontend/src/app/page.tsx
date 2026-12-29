@@ -17,6 +17,12 @@ export default function LandingPage() {
 
           <div className="flex items-center gap-2 text-xs font-semibold">
             <Link
+              href="/pricing"
+              className="hidden sm:inline-flex px-3 py-1.5 rounded-lg text-slate-300 hover:text-white transition-colors"
+            >
+              Pricing
+            </Link>
+            <Link
               href="/driver/login"
               className="px-3 py-1.5 rounded-lg border border-slate-700 text-slate-200 hover:border-slate-500 transition-colors"
             >

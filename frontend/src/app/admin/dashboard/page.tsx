@@ -374,11 +374,16 @@ export default function AdminDashboardPage() {
               <p className="text-sm font-bold text-white truncate">{company?.name}</p>
               <div className="flex items-center gap-2">
                 {company?.is_paid_company ? (
-                  <span className="text-[10px] font-semibold text-emerald-400">Paid Company</span>
+                  <Link href="/pricing" className="text-[10px] font-semibold text-emerald-400 hover:underline">
+                    Paid Company • View Plans
+                  </Link>
                 ) : (
-                  <span className="text-[10px] font-semibold text-amber-400">
-                    Free Tier (max {freeLimit} trucks) — Upgrade Soon
-                  </span>
+                  <Link
+                    href="/pricing"
+                    className="text-[10px] font-semibold text-amber-400 hover:text-amber-300 underline decoration-amber-500/60 underline-offset-2"
+                  >
+                    Free Tier (max {freeLimit} trucks) — Upgrade Plan →
+                  </Link>
                 )}
               </div>
             </div>
