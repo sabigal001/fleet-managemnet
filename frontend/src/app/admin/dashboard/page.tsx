@@ -88,6 +88,8 @@ export default function AdminDashboardPage() {
   const [queueFilter, setQueueFilter] = useState<"PENDING" | "REJECTED">("PENDING");
   const [company, setCompany] = useState<CompanyInfo | null>(null);
   const [freeLimit, setFreeLimit] = useState(2);
+  const [freeDriverLimit, setFreeDriverLimit] = useState(2);
+  const [upgradeModalOpen, setUpgradeModalOpen] = useState(false);
   const [trucks, setTrucks] = useState<TruckItem[]>([]);
   const [drivers, setDrivers] = useState<DriverItem[]>([]);
   const [logs, setLogs] = useState<LogItem[]>([]);
@@ -139,7 +141,7 @@ export default function AdminDashboardPage() {
   const loadAll = useCallback(async () => {
     try {
       const [meRes, truckRes, driverRes, logRes] = await Promise.all([
-        apiRequest<{ admin: { company: CompanyInfo }; free_tier_max_trucks: number }>("/api/admin/me/", {
+        apiRequest<{ admin: { company: CompanyInfo }; free_tier_max_trucks: number; free_tier_max_drivers?: number }>("/api/admin/me/", {
           role: "admin",
         }),
         apiRequest<{ trucks: TruckItem[]; free_tier_max_trucks: number }>("/api/admin/trucks/", {
@@ -152,6 +154,7 @@ export default function AdminDashboardPage() {
       ]);
       setCompany(meRes.admin.company);
       setFreeLimit(meRes.free_tier_max_trucks);
+      if (meRes.free_tier_max_drivers) setFreeDriverLimit(meRes.free_tier_max_drivers);
       setTrucks(truckRes.trucks);
       setDrivers(driverRes.drivers);
       setLogs(logRes.logs);
@@ -199,7 +202,12 @@ export default function AdminDashboardPage() {
       setMessage({ text: `Added ${res.created.length} truck(s)${skippedText}.`, tone: "ok" });
       loadAll();
     } catch (err) {
-      setMessage({ text: err instanceof Error ? err.message : "Could not add trucks.", tone: "err" });
+      const apiErr = err as { code?: string; status?: number; message?: string };
+      if (apiErr.code === "FREE_TIER_LIMIT" || apiErr.status === 403) {
+        setUpgradeModalOpen(true);
+      } else {
+        setMessage({ text: err instanceof Error ? err.message : "Could not add trucks.", tone: "err" });
+      }
     }
   };
 
@@ -382,7 +390,7 @@ export default function AdminDashboardPage() {
                     href="/pricing"
                     className="text-[10px] font-semibold text-amber-400 hover:text-amber-300 underline decoration-amber-500/60 underline-offset-2"
                   >
-                    Free Tier (max {freeLimit} trucks) — Upgrade Plan →
+                    Free: {freeLimit} trucks • {freeDriverLimit} drivers — Upgrade →
                   </Link>
                 )}
               </div>
@@ -699,6 +707,60 @@ export default function AdminDashboardPage() {
           </div>
         )}
       </main>
+
+      {/* Free Tier Truck Limit → Go Pro Modal */}
+      {upgradeModalOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4"
+          onClick={() => setUpgradeModalOpen(false)}
+        >
+          <div
+            className="w-full max-w-sm rounded-2xl border border-amber-500/60 bg-[#0D111A] overflow-hidden shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="h-1.5 w-full bg-amber-500" />
+            <div className="p-6 space-y-4">
+              <div className="flex items-start justify-between gap-2">
+                <div>
+                  <span className="text-[10px] font-bold uppercase tracking-wider text-amber-400">
+                    Free Plan Limit Reached
+                  </span>
+                  <h3 className="text-lg font-extrabold text-white mt-0.5">
+                    You can only add {freeLimit} trucks on Free
+                  </h3>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setUpgradeModalOpen(false)}
+                  aria-label="Close upgrade modal"
+                  className="p-1 text-slate-400 hover:text-white"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+              <p className="text-xs text-slate-300 leading-relaxed">
+                To add your <strong>3rd, 4th, 5th</strong> truck (up to <strong>15 vehicles &amp; 10 drivers</strong>), upgrade to the{" "}
+                <strong className="text-amber-400">Pro Plan for ₦50,000</strong>. Or go <strong>Max (₦150,000)</strong> for unlimited vehicles, unlimited drivers, and a free personal website.
+              </p>
+              <div className="flex flex-col gap-2">
+                <Link
+                  href="/pricing"
+                  className="w-full py-3 rounded-xl bg-amber-500 hover:bg-amber-400 text-black text-sm font-bold text-center transition-colors"
+                >
+                  Go Pro — ₦50,000
+                </Link>
+                <button
+                  type="button"
+                  onClick={() => setUpgradeModalOpen(false)}
+                  className="w-full py-2.5 rounded-xl border border-slate-700 text-xs text-slate-300 hover:text-white"
+                >
+                  Maybe Later
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Reject Reason Modal */}
       {rejectTarget && (

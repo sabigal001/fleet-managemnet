@@ -186,6 +186,7 @@ def admin_me(request):
         {
             "admin": data,
             "free_tier_max_trucks": settings.FREE_TIER_MAX_TRUCKS,
+            "free_tier_max_drivers": settings.FREE_TIER_MAX_DRIVERS,
         }
     )
 
@@ -232,8 +233,8 @@ def admin_trucks(request):
         return Response(
             {
                 "detail": (
-                    f"Free tier allows up to {settings.FREE_TIER_MAX_TRUCKS} trucks. "
-                    f"You currently have {existing_count}. Contact support to activate a Paid Company account."
+                    f"Free plan allows up to {settings.FREE_TIER_MAX_TRUCKS} trucks. "
+                    "Upgrade to Pro (₦50,000) to add a 3rd, 4th, 5th truck and up to 15 vehicles."
                 ),
                 "code": "FREE_TIER_LIMIT",
             },
@@ -406,6 +407,17 @@ def driver_register(request):
         return Response({"detail": "Driver passcode must be exactly 4 digits."}, status=status.HTTP_400_BAD_REQUEST)
     if Driver.objects.filter(company=company, phone=phone).exists():
         return Response({"detail": "A driver with this phone number is already registered in this company."}, status=status.HTTP_400_BAD_REQUEST)
+    if not company.is_paid_company and company.drivers.count() >= settings.FREE_TIER_MAX_DRIVERS:
+        return Response(
+            {
+                "detail": (
+                    f"This fleet has reached the Free plan limit of {settings.FREE_TIER_MAX_DRIVERS} drivers. "
+                    "Ask your Fleet Admin to upgrade to Pro (₦50,000) for up to 10 drivers."
+                ),
+                "code": "FREE_TIER_DRIVER_LIMIT",
+            },
+            status=status.HTTP_403_FORBIDDEN,
+        )
 
     driver = Driver(company=company, full_name=full_name, email=email, phone=phone)
     driver.set_passcode(passcode)

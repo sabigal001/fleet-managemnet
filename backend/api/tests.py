@@ -120,3 +120,26 @@ class FleetApiTests(TestCase):
         comp.is_paid_company = True
         comp.save()
         self.assertEqual(self.client.post("/api/admin/trucks/", {"plate_number": "EKY-333-CC"}, format="json").status_code, 201)
+
+    def test_free_tier_driver_limit(self):
+        reg = self.client.post(
+            "/api/admin/register/",
+            {"company_name": "TwoDriverCo", "email": "two@drivers.ng", "pin": "1234"},
+            format="json",
+        )
+        code = reg.data["admin"]["company"]["company_code"]
+        self.assertEqual(
+            self.client.post("/api/driver/register/", {"company_code": code, "full_name": "D1", "phone": "0801", "passcode": "1111"}, format="json").status_code,
+            201,
+        )
+        self.assertEqual(
+            self.client.post("/api/driver/register/", {"company_code": code, "full_name": "D2", "phone": "0802", "passcode": "2222"}, format="json").status_code,
+            201,
+        )
+        third = self.client.post(
+            "/api/driver/register/",
+            {"company_code": code, "full_name": "D3", "phone": "0803", "passcode": "3333"},
+            format="json",
+        )
+        self.assertEqual(third.status_code, 403)
+        self.assertEqual(third.data["code"], "FREE_TIER_DRIVER_LIMIT")

@@ -122,4 +122,5 @@ REST_FRAMEWORK = {
 # FleetLog App Configuration
 JWT_EXPIRY_HOURS = int(os.environ.get("JWT_EXPIRY_HOURS", "168"))  # 7 days
 FREE_TIER_MAX_TRUCKS = int(os.environ.get("FREE_TIER_MAX_TRUCKS", "2"))
+FREE_TIER_MAX_DRIVERS = int(os.environ.get("FREE_TIER_MAX_DRIVERS", "2"))
 PAYSTACK_SECRET_KEY = os.environ.get("PAYSTACK_SECRET_KEY", "").strip()
