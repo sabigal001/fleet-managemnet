@@ -1,6 +1,12 @@
 from django.contrib import admin
 
-from .models import AdminUser, Company, DailyLog, Driver, Truck
+from .models import AdminUser, Company, DailyLog, Driver, LogReceipt, Truck
+
+
+class LogReceiptInline(admin.TabularInline):
+    model = LogReceipt
+    extra = 0
+    readonly_fields = ("uploaded_at",)
 
 
 @admin.register(Company)
@@ -27,23 +33,27 @@ class AdminUserAdmin(admin.ModelAdmin):
 
 @admin.register(Truck)
 class TruckAdmin(admin.ModelAdmin):
-    list_display = ("plate_number", "company", "color", "is_assigned", "assigned_at")
+    list_display = ("plate_number", "company", "color", "is_assigned", "assigned_driver", "assigned_at")
     list_filter = ("is_assigned", "color", "company")
-    search_fields = ("plate_number", "company__company_code")
+    search_fields = ("plate_number", "company__company_code", "assigned_driver__full_name")
 
 
 @admin.register(Driver)
 class DriverAdmin(admin.ModelAdmin):
-    list_display = ("full_name", "phone", "company", "assigned_truck", "created_at")
+    list_display = ("full_name", "phone", "company", "truck_count", "created_at")
     list_filter = ("company",)
     search_fields = ("full_name", "phone", "company__company_code")
     readonly_fields = ("passcode_hash", "created_at")
+
+    def truck_count(self, obj):
+        return obj.assigned_trucks.count()
 
 
 @admin.register(DailyLog)
 class DailyLogAdmin(admin.ModelAdmin):
     list_display = (
         "log_date",
+        "title",
         "truck",
         "driver",
         "revenue_ngn",
@@ -53,4 +63,5 @@ class DailyLogAdmin(admin.ModelAdmin):
         "company",
     )
     list_filter = ("status", "log_date", "company")
-    search_fields = ("truck__plate_number", "driver__full_name", "company__company_code")
+    search_fields = ("title", "truck__plate_number", "driver__full_name", "company__company_code")
+    inlines = [LogReceiptInline]

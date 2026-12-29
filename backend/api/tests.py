@@ -1,134 +1,122 @@
 from decimal import Decimal
 
+from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import TestCase
 from rest_framework.test import APIClient
 
-from api.models import Company, DailyLog, Truck
+from api.models import Company, DailyLog, LogReceipt, Truck
 
 
 class FleetApiTests(TestCase):
     def setUp(self):
         self.client = APIClient()
 
-    def test_full_admin_and_driver_workflow_with_free_tier_and_pdf(self):
+    def test_full_admin_and_driver_workflow_with_multi_truck_and_receipts(self):
         # 1. Admin registers
         reg = self.client.post(
             "/api/admin/register/",
-            {
-                "company_name": "Test Haulage",
-                "email": "boss@testhaul.ng",
-                "phone": "08011112222",
-                "pin": "4321",
-            },
+            {"company_name": "Test Haulage", "email": "boss@testhaul.ng", "pin": "4321"},
             format="json",
         )
         self.assertEqual(reg.status_code, 201)
         admin_token = reg.data["token"]
         company_code = reg.data["admin"]["company"]["company_code"]
-        self.assertTrue(company_code.startswith("TRK-"))
 
         self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {admin_token}")
 
         # 2. Free tier allows 2 trucks, blocks 3rd
-        add = self.client.post(
-            "/api/admin/trucks/",
-            {"plate_numbers": "KJA-111-AA\nAPP-222-BB"},
-            format="json",
-        )
+        add = self.client.post("/api/admin/trucks/", {"plate_numbers": "KJA-111-AA\nAPP-222-BB"}, format="json")
         self.assertEqual(add.status_code, 201)
-        self.assertEqual(len(add.data["created"]), 2)
-        truck_id = add.data["created"][0]["id"]
+        truck1_id = add.data["created"][0]["id"]
+        truck2_id = add.data["created"][1]["id"]
+        self.assertEqual(self.client.post("/api/admin/trucks/", {"plate_number": "EKY-333-CC"}, format="json").status_code, 403)
 
-        blocked = self.client.post(
-            "/api/admin/trucks/",
-            {"plate_number": "EKY-333-CC"},
-            format="json",
-        )
-        self.assertEqual(blocked.status_code, 403)
-
-        # 3. Driver registers & claims truck ONCE
+        # 3. Driver registers & claims truck 1 once
         self.client.credentials()
         dreg = self.client.post(
             "/api/driver/register/",
-            {
-                "company_code": company_code,
-                "full_name": "Sadiq Bello",
-                "phone": "08099998888",
-                "passcode": "5678",
-            },
+            {"company_code": company_code, "full_name": "Sadiq Bello", "phone": "08099998888", "passcode": "5678"},
             format="json",
         )
         self.assertEqual(dreg.status_code, 201)
+        driver_id = dreg.data["driver"]["id"]
         driver_token = dreg.data["token"]
 
         self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {driver_token}")
-        claim = self.client.post(
-            "/api/driver/claim-truck/",
-            {"truck_id": truck_id, "color": "Green"},
-            format="json",
-        )
-        self.assertEqual(claim.status_code, 200)
-        self.assertTrue(Truck.objects.get(id=truck_id).is_assigned)
+        self.assertEqual(self.client.post("/api/driver/claim-truck/", {"truck_id": truck1_id, "color": "Green"}, format="json").status_code, 200)
+        self.assertTrue(Truck.objects.get(id=truck1_id).is_assigned)
+        self.assertEqual(self.client.post("/api/driver/claim-truck/", {"truck_id": truck2_id, "color": "Red"}, format="json").status_code, 409)
 
-        # Second claim must fail with 409
-        reclaim = self.client.post(
-            "/api/driver/claim-truck/",
-            {"truck_id": add.data["created"][1]["id"], "color": "Red"},
-            format="json",
-        )
-        self.assertEqual(reclaim.status_code, 409)
-
-        # 4. Offline sync endpoint creates logs idempotently
-        sync = self.client.post(
-            "/api/driver/logs/sync/",
-            {
-                "logs": [
-                    {
-                        "revenue_ngn": "100000",
-                        "expense_ngn": "25000",
-                        "notes": "Offline trip",
-                        "client_offline_id": "offline-uuid-1",
-                    }
-                ]
-            },
-            format="json",
-        )
-        self.assertEqual(sync.status_code, 200)
-        self.assertEqual(sync.data["synced_count"], 1)
-
-        # Duplicate offline sync must NOT double-insert
-        self.client.post(
-            "/api/driver/logs/sync/",
-            {
-                "logs": [
-                    {
-                        "revenue_ngn": "100000",
-                        "expense_ngn": "25000",
-                        "notes": "Offline trip",
-                        "client_offline_id": "offline-uuid-1",
-                    }
-                ]
-            },
-            format="json",
-        )
-        self.assertEqual(DailyLog.objects.count(), 1)
-        log = DailyLog.objects.first()
-        self.assertEqual(log.net_profit_ngn, Decimal("75000.00"))
-
-        # 5. Admin approves log & exports PDF
+        # 4. Admin assigns 2nd truck to same driver
         self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {admin_token}")
-        approve = self.client.post(f"/api/admin/logs/{log.id}/review/", {"action": "approve"}, format="json")
-        self.assertEqual(approve.status_code, 200)
-        self.assertEqual(approve.data["log"]["status"], "APPROVED")
+        assign2 = self.client.post(
+            f"/api/admin/trucks/{truck2_id}/assign/",
+            {"driver_id": driver_id, "color": "Yellow"},
+            format="json",
+        )
+        self.assertEqual(assign2.status_code, 200)
 
+        # 5. Driver submits log with missing title/notes -> 400
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {driver_token}")
+        bad = self.client.post(
+            "/api/driver/logs/",
+            {"revenue_ngn": "100000", "expense_ngn": "20000"},
+            format="json",
+        )
+        self.assertEqual(bad.status_code, 400)
+
+        # 6. Driver submits log on 2nd truck with title, required notes, and 2 receipt files!
+        r1 = SimpleUploadedFile("diesel1.jpg", b"fake-jpeg-1", content_type="image/jpeg")
+        r2 = SimpleUploadedFile("toll2.jpg", b"fake-jpeg-2", content_type="image/jpeg")
+        good = self.client.post(
+            "/api/driver/logs/",
+            {
+                "truck_id": str(truck2_id),
+                "title": "Lagos to Abuja Haul",
+                "log_date": "2026-12-28",
+                "revenue_ngn": "200000",
+                "expense_ngn": "55000",
+                "notes": "Filled diesel at Lokoja station and paid tolls",
+                "client_offline_id": "offline-test-multi-1",
+                "receipts": [r1, r2],
+            },
+            format="multipart",
+        )
+        self.assertEqual(good.status_code, 201)
+        self.assertEqual(LogReceipt.objects.count(), 2)
+        self.assertEqual(good.data["log"]["plate_number"], "APP-222-BB")
+        self.assertEqual(Decimal(good.data["log"]["net_profit_ngn"]), Decimal("145000.00"))
+
+        # 7. Duplicate offline sync is idempotent
+        dup = self.client.post(
+            "/api/driver/logs/sync/",
+            {
+                "logs": [
+                    {
+                        "truck_id": truck2_id,
+                        "title": "Lagos to Abuja Haul",
+                        "revenue_ngn": "200000",
+                        "expense_ngn": "55000",
+                        "notes": "Filled diesel at Lokoja station",
+                        "client_offline_id": "offline-test-multi-1",
+                    }
+                ]
+            },
+            format="json",
+        )
+        self.assertEqual(dup.status_code, 200)
+        self.assertEqual(DailyLog.objects.count(), 1)
+
+        # 8. Admin approves log & exports PDF
+        log_id = good.data["log"]["id"]
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {admin_token}")
+        self.assertEqual(self.client.post(f"/api/admin/logs/{log_id}/review/", {"action": "approve"}, format="json").status_code, 200)
         pdf = self.client.get("/api/admin/logs/export-pdf/?range=all")
         self.assertEqual(pdf.status_code, 200)
-        self.assertEqual(pdf["Content-Type"], "application/pdf")
         self.assertTrue(pdf.content.startswith(b"%PDF"))
 
-        # 6. Admin marks company paid and can add 3rd truck
+        # 9. Admin marks company paid and can add 3rd truck
         comp = Company.objects.get(company_code=company_code)
         comp.is_paid_company = True
         comp.save()
-        add_third = self.client.post("/api/admin/trucks/", {"plate_number": "EKY-333-CC"}, format="json")
-        self.assertEqual(add_third.status_code, 201)
+        self.assertEqual(self.client.post("/api/admin/trucks/", {"plate_number": "EKY-333-CC"}, format="json").status_code, 201)

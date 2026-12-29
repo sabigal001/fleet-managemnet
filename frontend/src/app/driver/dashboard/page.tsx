@@ -1,10 +1,20 @@
 "use client";
 
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
-import { Wifi, WifiOff, RefreshCw, LogOut, Send } from "lucide-react";
-import { apiRequest, clearToken, getToken } from "@/lib/api";
+import {
+  Wifi,
+  WifiOff,
+  RefreshCw,
+  LogOut,
+  Send,
+  Camera,
+  X,
+  Calendar,
+} from "lucide-react";
+import { apiRequest, apiUpload, clearToken, getToken } from "@/lib/api";
 import { formatNaira } from "@/lib/format";
+import { compressReceiptImage } from "@/lib/imageCompress";
 import {
   enqueueOfflineLog,
   generateOfflineId,
@@ -15,17 +25,33 @@ import {
 import { TruckBadge } from "@/components/TruckBadge";
 import { StatusBadge } from "@/components/StatusBadge";
 
+interface AssignedTruck {
+  id: number;
+  plate_number: string;
+  color: string | null;
+}
+
 interface DriverInfo {
   id: number;
   full_name: string;
   phone: string;
   company_name: string;
   company_code: string;
-  assigned_truck: { id: number; plate_number: string; color: string | null } | null;
+  assigned_trucks?: AssignedTruck[];
+  assigned_truck: AssignedTruck | null;
+}
+
+interface ReceiptInfo {
+  id: number;
+  url: string;
+  original_name: string;
 }
 
 interface DriverLog {
   id: number;
+  plate_number: string;
+  truck_color: string | null;
+  title: string;
   log_date: string;
   revenue_ngn: string;
   expense_ngn: string;
@@ -33,22 +59,44 @@ interface DriverLog {
   notes: string;
   status: "PENDING" | "APPROVED" | "REJECTED";
   rejection_reason: string;
+  receipts: ReceiptInfo[];
+}
+
+interface PendingReceipt {
+  id: string;
+  file: File;
+  previewUrl: string;
 }
 
 export default function DriverDashboardPage() {
   const router = useRouter();
+  const fileInputRef = useRef<HTMLInputElement>(null);
+
   const [driver, setDriver] = useState<DriverInfo | null>(null);
+  const [selectedTruckId, setSelectedTruckId] = useState<number | null>(null);
   const [logs, setLogs] = useState<DriverLog[]>([]);
   const [offlineQueue, setOfflineQueue] = useState<OfflineLogItem[]>([]);
   const [online, setOnline] = useState(true);
   const [syncing, setSyncing] = useState(false);
 
   // Form fields
+  const [title, setTitle] = useState("");
+  const [logDate, setLogDate] = useState(() => new Date().toISOString().slice(0, 10));
   const [revenue, setRevenue] = useState("");
   const [expense, setExpense] = useState("");
   const [notes, setNotes] = useState("");
+  const [receipts, setReceipts] = useState<PendingReceipt[]>([]);
+  const [compressing, setCompressing] = useState(false);
   const [banner, setBanner] = useState<{ text: string; tone: "ok" | "offline" | "err" } | null>(null);
   const [sending, setSending] = useState(false);
+  const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
+
+  const assignedTrucks: AssignedTruck[] =
+    driver?.assigned_trucks && driver.assigned_trucks.length > 0
+      ? driver.assigned_trucks
+      : driver?.assigned_truck
+      ? [driver.assigned_truck]
+      : [];
 
   const loadDriverData = useCallback(async () => {
     try {
@@ -56,11 +104,18 @@ export default function DriverDashboardPage() {
         apiRequest<{ driver: DriverInfo }>("/api/driver/me/", { role: "driver" }),
         apiRequest<{ logs: DriverLog[] }>("/api/driver/logs/", { role: "driver" }),
       ]);
-      if (!meRes.driver.assigned_truck) {
+      const list =
+        meRes.driver.assigned_trucks && meRes.driver.assigned_trucks.length > 0
+          ? meRes.driver.assigned_trucks
+          : meRes.driver.assigned_truck
+          ? [meRes.driver.assigned_truck]
+          : [];
+      if (list.length === 0) {
         router.replace("/driver/claim-truck");
         return;
       }
       setDriver(meRes.driver);
+      setSelectedTruckId((prev) => (prev && list.some((t) => t.id === prev) ? prev : list[0].id));
       setLogs(logsRes.logs);
       try {
         localStorage.setItem("fleetlog_cached_driver", JSON.stringify(meRes.driver));
@@ -73,10 +128,14 @@ export default function DriverDashboardPage() {
         clearToken("driver");
         router.replace("/driver/login");
       } else {
-        // Weak/offline fallback: show cached driver profile so form still works!
         try {
           const cached = localStorage.getItem("fleetlog_cached_driver");
-          if (cached) setDriver(JSON.parse(cached));
+          if (cached) {
+            const parsed = JSON.parse(cached) as DriverInfo;
+            setDriver(parsed);
+            const first = parsed.assigned_trucks?.[0] ?? parsed.assigned_truck;
+            if (first) setSelectedTruckId(first.id);
+          }
         } catch {
           // ignore
         }
@@ -85,29 +144,40 @@ export default function DriverDashboardPage() {
   }, [router]);
 
   const syncQueue = useCallback(async () => {
-    const queue = loadOfflineQueue();
+    const queue = await loadOfflineQueue();
     if (queue.length === 0 || !getToken("driver")) return;
     setSyncing(true);
-    try {
-      const res = await apiRequest<{ synced_offline_ids: string[]; synced_count: number }>(
-        "/api/driver/logs/sync/",
-        {
-          method: "POST",
-          role: "driver",
-          body: { logs: queue },
+    const syncedIds: string[] = [];
+
+    for (const item of queue) {
+      try {
+        const fd = new FormData();
+        fd.append("client_offline_id", item.client_offline_id);
+        if (item.truck_id) fd.append("truck_id", String(item.truck_id));
+        fd.append("title", item.title || "Offline Log");
+        fd.append("log_date", item.log_date);
+        fd.append("revenue_ngn", item.revenue_ngn);
+        fd.append("expense_ngn", item.expense_ngn);
+        fd.append("notes", item.notes || "Submitted offline");
+        if (item.receipts && item.receipts.length > 0) {
+          for (const r of item.receipts) {
+            fd.append("receipts", r.blob, r.name);
+          }
         }
-      );
-      const remaining = removeSyncedOfflineLogs(res.synced_offline_ids);
-      setOfflineQueue(remaining);
-      if (res.synced_count > 0) {
-        setBanner({ text: `Synced ${res.synced_count} offline log(s) to Admin!`, tone: "ok" });
-        await loadDriverData();
+        await apiUpload("/api/driver/logs/", fd, "driver");
+        syncedIds.push(item.client_offline_id);
+      } catch {
+        // Keep failed items queued safely for next retry
       }
-    } catch {
-      // Still offline or flaky network; keep items queued safely
-    } finally {
-      setSyncing(false);
     }
+
+    const remaining = await removeSyncedOfflineLogs(syncedIds);
+    setOfflineQueue(remaining);
+    if (syncedIds.length > 0) {
+      setBanner({ text: `Synced ${syncedIds.length} offline log(s) to Admin!`, tone: "ok" });
+      await loadDriverData();
+    }
+    setSyncing(false);
   }, [loadDriverData]);
 
   useEffect(() => {
@@ -116,7 +186,7 @@ export default function DriverDashboardPage() {
       return;
     }
     setOnline(typeof navigator !== "undefined" ? navigator.onLine : true);
-    setOfflineQueue(loadOfflineQueue());
+    loadOfflineQueue().then(setOfflineQueue);
     loadDriverData().then(() => {
       if (navigator.onLine) syncQueue();
     });
@@ -135,10 +205,57 @@ export default function DriverDashboardPage() {
     };
   }, [loadDriverData, router, syncQueue]);
 
+  const handleFilesSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const rawFiles = Array.from(e.target.files || []);
+    if (rawFiles.length === 0) return;
+    setCompressing(true);
+    try {
+      const processed: PendingReceipt[] = [];
+      for (const f of rawFiles) {
+        const compressed = await compressReceiptImage(f);
+        processed.push({
+          id: generateOfflineId(),
+          file: compressed,
+          previewUrl: URL.createObjectURL(compressed),
+        });
+      }
+      setReceipts((prev) => [...prev, ...processed]);
+    } finally {
+      setCompressing(false);
+      if (fileInputRef.current) fileInputRef.current.value = "";
+    }
+  };
+
+  const removePendingReceipt = (id: string) => {
+    setReceipts((prev) => {
+      const target = prev.find((r) => r.id === id);
+      if (target) URL.revokeObjectURL(target.previewUrl);
+      return prev.filter((r) => r.id !== id);
+    });
+  };
+
+  const clearForm = () => {
+    setTitle("");
+    setLogDate(new Date().toISOString().slice(0, 10));
+    setRevenue("");
+    setExpense("");
+    setNotes("");
+    receipts.forEach((r) => URL.revokeObjectURL(r.previewUrl));
+    setReceipts([]);
+  };
+
   const handleSubmitLog = async (e: React.FormEvent) => {
     e.preventDefault();
     setBanner(null);
 
+    if (!title.trim()) {
+      setBanner({ text: "Please enter a short Trip / Log Title.", tone: "err" });
+      return;
+    }
+    if (notes.trim().length < 3) {
+      setBanner({ text: "Notes are required — describe the route, fuel stop, or repairs.", tone: "err" });
+      return;
+    }
     const revNum = Number(revenue);
     const expNum = Number(expense || "0");
     if (!revenue || Number.isNaN(revNum) || revNum < 0) {
@@ -150,46 +267,57 @@ export default function DriverDashboardPage() {
       return;
     }
 
-    const payload: OfflineLogItem = {
-      client_offline_id: generateOfflineId(),
-      log_date: new Date().toISOString().slice(0, 10),
-      revenue_ngn: String(revNum),
-      expense_ngn: String(expNum),
-      notes: notes.trim(),
-      queued_at: new Date().toISOString(),
-    };
-
-    const queueLocally = () => {
-      const next = enqueueOfflineLog(payload);
+    const offlineId = generateOfflineId();
+    const queueLocally = async () => {
+      const queuedReceipts = receipts.map((r) => ({
+        name: r.file.name,
+        type: r.file.type || "image/jpeg",
+        blob: r.file,
+      }));
+      const next = await enqueueOfflineLog({
+        client_offline_id: offlineId,
+        truck_id: selectedTruckId ?? undefined,
+        title: title.trim(),
+        log_date: logDate,
+        revenue_ngn: String(revNum),
+        expense_ngn: String(expNum),
+        notes: notes.trim(),
+        queued_at: new Date().toISOString(),
+        receipts: queuedReceipts,
+      });
       setOfflineQueue(next);
-      setRevenue("");
-      setExpense("");
-      setNotes("");
+      clearForm();
       setBanner({
-        text: "Saved Offline — Will Auto-Sync automatically when signal returns.",
+        text: "Saved Offline (with receipts) — Will Auto-Sync when signal returns.",
         tone: "offline",
       });
     };
 
     if (!navigator.onLine) {
-      queueLocally();
+      await queueLocally();
       return;
     }
 
     setSending(true);
     try {
-      await apiRequest("/api/driver/logs/", {
-        method: "POST",
-        role: "driver",
-        body: payload,
-      });
-      setRevenue("");
-      setExpense("");
-      setNotes("");
-      setBanner({ text: "Log sent to Admin successfully!", tone: "ok" });
+      const fd = new FormData();
+      fd.append("client_offline_id", offlineId);
+      if (selectedTruckId) fd.append("truck_id", String(selectedTruckId));
+      fd.append("title", title.trim());
+      fd.append("log_date", logDate);
+      fd.append("revenue_ngn", String(revNum));
+      fd.append("expense_ngn", String(expNum));
+      fd.append("notes", notes.trim());
+      for (const r of receipts) {
+        fd.append("receipts", r.file, r.file.name);
+      }
+
+      await apiUpload("/api/driver/logs/", fd, "driver");
+      clearForm();
+      setBanner({ text: "Log & receipts sent to Admin successfully!", tone: "ok" });
       await loadDriverData();
     } catch {
-      queueLocally();
+      await queueLocally();
     } finally {
       setSending(false);
     }
@@ -197,7 +325,6 @@ export default function DriverDashboardPage() {
 
   return (
     <div className="min-h-screen bg-black text-slate-50 pb-12">
-      {/* Compact Sticky Driver Header */}
       <header className="sticky top-0 z-30 glass-header">
         <div className="max-w-xl mx-auto px-4 h-16 flex items-center justify-between gap-2">
           <div className="min-w-0">
@@ -211,6 +338,9 @@ export default function DriverDashboardPage() {
                 <span className="inline-flex items-center gap-1 text-sky-300">
                   <WifiOff className="w-3 h-3" /> Offline Mode
                 </span>
+              )}
+              {driver?.company_code && (
+                <span className="text-slate-500 font-mono">• {driver.company_code}</span>
               )}
             </div>
           </div>
@@ -230,26 +360,32 @@ export default function DriverDashboardPage() {
       </header>
 
       <main className="max-w-xl mx-auto px-4 py-5 space-y-5">
-        {/* Locked Truck Badge */}
-        {driver?.assigned_truck && (
-          <div className="rounded-2xl border border-slate-800 bg-card p-4 flex items-center justify-between gap-2">
-            <div>
-              <p className="text-[10px] uppercase tracking-wider text-slate-400 font-semibold">
-                Assigned Truck (Locked)
-              </p>
-              <div className="mt-1">
-                <TruckBadge
-                  plateNumber={driver.assigned_truck.plate_number}
-                  color={driver.assigned_truck.color}
-                  size="lg"
-                />
-              </div>
+        {/* Truck Selector / Toggle (supports 1 or 2+ assigned trucks!) */}
+        {assignedTrucks.length > 0 && (
+          <div className="rounded-2xl border border-slate-800 bg-card p-4 space-y-2.5">
+            <p className="text-[10px] uppercase tracking-wider text-slate-400 font-semibold">
+              {assignedTrucks.length > 1 ? "Select Truck for This Log" : "Assigned Truck (Locked)"}
+            </p>
+            <div className="flex flex-wrap gap-2">
+              {assignedTrucks.map((t) => {
+                const active = t.id === selectedTruckId;
+                return (
+                  <button
+                    key={t.id}
+                    type="button"
+                    onClick={() => setSelectedTruckId(t.id)}
+                    className={`rounded-xl p-0.5 border-2 transition-colors ${
+                      active ? "border-emerald-500" : "border-transparent opacity-70 hover:opacity-100"
+                    }`}
+                  >
+                    <TruckBadge plateNumber={t.plate_number} color={t.color} size="lg" />
+                  </button>
+                );
+              })}
             </div>
-            <span className="font-mono text-[11px] text-slate-400">{driver.company_code}</span>
           </div>
         )}
 
-        {/* Banner Feedback */}
         {banner && (
           <div
             className={`p-3.5 rounded-xl border text-xs font-semibold ${
@@ -264,13 +400,10 @@ export default function DriverDashboardPage() {
           </div>
         )}
 
-        {/* Offline Queue Sync Bar */}
         {offlineQueue.length > 0 && (
           <div className="rounded-2xl border border-sky-500/35 bg-sky-500/10 p-3.5 flex items-center justify-between gap-3">
             <div className="text-xs">
-              <p className="font-bold text-sky-200">
-                {offlineQueue.length} log(s) saved offline
-              </p>
+              <p className="font-bold text-sky-200">{offlineQueue.length} log(s) saved offline</p>
               <p className="text-sky-300/80">Will auto-sync when connection returns.</p>
             </div>
             <button
@@ -285,59 +418,149 @@ export default function DriverDashboardPage() {
           </div>
         )}
 
-        {/* Ultra-Simple Large-Touch-Target Daily Form */}
+        {/* Daily Log Form */}
         <form onSubmit={handleSubmitLog} className="rounded-2xl border border-slate-800 bg-card p-5 space-y-4">
-          <h1 className="text-lg font-extrabold text-white">Submit Today&apos;s Log</h1>
+          <h1 className="text-lg font-extrabold text-white">Submit Activity Log</h1>
 
           <div>
             <label className="block text-xs font-semibold text-slate-300 mb-1.5">
-              Total Amount / Revenue Made Today (₦)
+              Trip / Log Title <span className="text-red-400">*</span>
             </label>
             <input
-              type="number"
-              inputMode="decimal"
-              min="0"
-              step="any"
+              type="text"
               required
-              value={revenue}
-              onChange={(e) => setRevenue(e.target.value)}
-              placeholder="e.g. 150000"
-              className="w-full px-4 py-4 rounded-xl bg-black border border-slate-700 font-mono text-lg font-bold text-white placeholder:text-slate-600 focus:border-emerald-500 focus:outline-none"
+              maxLength={140}
+              value={title}
+              onChange={(e) => setTitle(e.target.value)}
+              placeholder="e.g. Lagos to Ibadan Cement Drop"
+              className="w-full px-4 py-3.5 rounded-xl bg-black border border-slate-700 text-sm text-white placeholder:text-slate-600 focus:border-emerald-500 focus:outline-none"
             />
           </div>
 
           <div>
             <label className="block text-xs font-semibold text-slate-300 mb-1.5">
-              Fuel / Expenses (₦)
+              Trip Date <span className="text-red-400">*</span>
             </label>
-            <input
-              type="number"
-              inputMode="decimal"
-              min="0"
-              step="any"
-              value={expense}
-              onChange={(e) => setExpense(e.target.value)}
-              placeholder="e.g. 45000"
-              className="w-full px-4 py-4 rounded-xl bg-black border border-slate-700 font-mono text-lg font-bold text-amber-300 placeholder:text-slate-600 focus:border-amber-500 focus:outline-none"
-            />
+            <div className="relative">
+              <input
+                type="date"
+                required
+                value={logDate}
+                max={new Date().toISOString().slice(0, 10)}
+                onChange={(e) => setLogDate(e.target.value)}
+                className="w-full px-4 py-3.5 rounded-xl bg-black border border-slate-700 font-mono text-sm text-white focus:border-emerald-500 focus:outline-none"
+              />
+              <Calendar className="w-4 h-4 text-slate-500 absolute right-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label className="block text-xs font-semibold text-slate-300 mb-1.5">
+                Revenue Made (₦) <span className="text-red-400">*</span>
+              </label>
+              <input
+                type="number"
+                inputMode="decimal"
+                min="0"
+                step="any"
+                required
+                value={revenue}
+                onChange={(e) => setRevenue(e.target.value)}
+                placeholder="150000"
+                className="w-full px-4 py-3.5 rounded-xl bg-black border border-slate-700 font-mono text-base font-bold text-white placeholder:text-slate-600 focus:border-emerald-500 focus:outline-none"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-slate-300 mb-1.5">
+                Fuel / Expenses (₦)
+              </label>
+              <input
+                type="number"
+                inputMode="decimal"
+                min="0"
+                step="any"
+                value={expense}
+                onChange={(e) => setExpense(e.target.value)}
+                placeholder="45000"
+                className="w-full px-4 py-3.5 rounded-xl bg-black border border-slate-700 font-mono text-base font-bold text-amber-300 placeholder:text-slate-600 focus:border-amber-500 focus:outline-none"
+              />
+            </div>
           </div>
 
           <div>
             <label className="block text-xs font-semibold text-slate-300 mb-1.5">
-              Notes (Optional)
+              Notes <span className="text-red-400">*</span>
             </label>
             <textarea
-              rows={2}
+              rows={3}
+              required
+              minLength={3}
               value={notes}
               onChange={(e) => setNotes(e.target.value)}
-              placeholder="Route, diesel stop, or repair note..."
+              placeholder="Route, diesel station, toll fees, or repair details..."
               className="w-full px-4 py-3 rounded-xl bg-black border border-slate-700 text-sm text-white placeholder:text-slate-600 focus:border-emerald-500 focus:outline-none"
             />
           </div>
 
+          {/* Unlimited Compressed Receipts Upload */}
+          <div className="space-y-2.5">
+            <div className="flex items-center justify-between">
+              <label className="text-xs font-semibold text-slate-300">
+                Receipt Photos (Optional, unlimited)
+              </label>
+              <span className="text-[10px] text-slate-500">Auto-compressed for 3G</span>
+            </div>
+
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept="image/*"
+              multiple
+              onChange={handleFilesSelected}
+              className="hidden"
+            />
+
+            <button
+              type="button"
+              disabled={compressing}
+              onClick={() => fileInputRef.current?.click()}
+              className="w-full py-3 rounded-xl border border-dashed border-slate-600 hover:border-emerald-500 bg-black text-slate-200 text-xs font-semibold flex items-center justify-center gap-2 transition-colors"
+            >
+              <Camera className="w-4 h-4 text-emerald-400" />
+              <span>
+                {compressing
+                  ? "Compressing photo(s)..."
+                  : receipts.length > 0
+                  ? `Add More Receipts (${receipts.length} attached)`
+                  : "Take or Attach Receipt Photos"}
+              </span>
+            </button>
+
+            {receipts.length > 0 && (
+              <div className="grid grid-cols-4 gap-2">
+                {receipts.map((r) => (
+                  <div key={r.id} className="relative rounded-lg overflow-hidden border border-slate-700 aspect-square bg-black">
+                    {/* eslint-disable-next-line @next/next/no-img-element */}
+                    <img src={r.previewUrl} alt="Receipt preview" className="w-full h-full object-cover" />
+                    <button
+                      type="button"
+                      onClick={() => removePendingReceipt(r.id)}
+                      aria-label="Remove receipt"
+                      className="absolute top-1 right-1 w-5 h-5 rounded-full bg-black/80 text-white flex items-center justify-center"
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
           <button
             type="submit"
-            disabled={sending}
+            disabled={sending || compressing}
             className="w-full py-4 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-black font-extrabold text-base flex items-center justify-center gap-2 disabled:opacity-50 transition-colors"
           >
             <Send className="w-4 h-4" />
@@ -345,7 +568,7 @@ export default function DriverDashboardPage() {
           </button>
         </form>
 
-        {/* Queued Offline Logs Preview */}
+        {/* Queued Offline Logs */}
         {offlineQueue.length > 0 && (
           <div className="space-y-2">
             <h2 className="text-xs font-semibold uppercase tracking-wider text-sky-300">
@@ -356,11 +579,15 @@ export default function DriverDashboardPage() {
                 key={item.client_offline_id}
                 className="rounded-xl border border-sky-500/30 bg-sky-500/5 p-3.5 flex items-center justify-between gap-2 text-xs"
               >
-                <div>
+                <div className="min-w-0">
                   <StatusBadge status="OFFLINE" />
-                  <p className="text-slate-300 mt-1 font-mono">{item.log_date}</p>
+                  <p className="font-semibold text-white mt-1 truncate">{item.title}</p>
+                  <p className="text-slate-400 font-mono">
+                    {item.log_date}
+                    {item.receipts?.length ? ` • ${item.receipts.length} receipt(s)` : ""}
+                  </p>
                 </div>
-                <div className="text-right font-mono">
+                <div className="text-right font-mono shrink-0">
                   <p className="font-bold text-white">{formatNaira(item.revenue_ngn)}</p>
                   <p className="text-amber-400">-{formatNaira(item.expense_ngn)}</p>
                 </div>
@@ -382,27 +609,71 @@ export default function DriverDashboardPage() {
             logs.map((log) => (
               <div
                 key={log.id}
-                className="rounded-xl border border-slate-800 bg-card p-3.5 flex items-start justify-between gap-3 text-xs"
+                className="rounded-xl border border-slate-800 bg-card p-3.5 space-y-2.5 text-xs"
               >
-                <div className="space-y-1 min-w-0">
-                  <div className="flex items-center gap-2">
-                    <StatusBadge status={log.status} />
-                    <span className="font-mono text-slate-400">{log.log_date}</span>
+                <div className="flex items-start justify-between gap-3">
+                  <div className="space-y-1 min-w-0">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <StatusBadge status={log.status} />
+                      <span className="font-mono text-slate-400">{log.log_date}</span>
+                      <span className="font-mono text-[10px] text-slate-400">{log.plate_number}</span>
+                    </div>
+                    {log.title && <p className="font-bold text-sm text-white">{log.title}</p>}
+                    {log.notes && <p className="text-slate-300">{log.notes}</p>}
+                    {log.rejection_reason && (
+                      <p className="text-red-400">Reason: {log.rejection_reason}</p>
+                    )}
                   </div>
-                  {log.notes && <p className="text-slate-300 truncate">{log.notes}</p>}
-                  {log.rejection_reason && (
-                    <p className="text-red-400">Reason: {log.rejection_reason}</p>
-                  )}
+                  <div className="text-right font-mono shrink-0">
+                    <p className="font-bold text-white">{formatNaira(log.revenue_ngn)}</p>
+                    <p className="text-amber-400">-{formatNaira(log.expense_ngn)}</p>
+                  </div>
                 </div>
-                <div className="text-right font-mono shrink-0">
-                  <p className="font-bold text-white">{formatNaira(log.revenue_ngn)}</p>
-                  <p className="text-amber-400">-{formatNaira(log.expense_ngn)}</p>
-                </div>
+
+                {log.receipts && log.receipts.length > 0 && (
+                  <div className="flex gap-2 overflow-x-auto pt-1">
+                    {log.receipts.map((rc) => (
+                      <button
+                        key={rc.id}
+                        type="button"
+                        onClick={() => setLightboxUrl(rc.url)}
+                        className="w-12 h-12 rounded-lg overflow-hidden border border-slate-700 shrink-0"
+                        title={rc.original_name}
+                      >
+                        {/* eslint-disable-next-line @next/next/no-img-element */}
+                        <img src={rc.url} alt={rc.original_name} className="w-full h-full object-cover" />
+                      </button>
+                    ))}
+                  </div>
+                )}
               </div>
             ))
           )}
         </div>
       </main>
+
+      {lightboxUrl && (
+        <div
+          className="fixed inset-0 z-50 bg-black/90 flex items-center justify-center p-4"
+          onClick={() => setLightboxUrl(null)}
+        >
+          <button
+            type="button"
+            onClick={() => setLightboxUrl(null)}
+            aria-label="Close receipt preview"
+            className="absolute top-4 right-4 p-2 rounded-full bg-slate-800 text-white"
+          >
+            <X className="w-5 h-5" />
+          </button>
+          {/* eslint-disable-next-line @next/next/no-img-element */}
+          <img
+            src={lightboxUrl}
+            alt="Receipt"
+            className="max-h-[85vh] max-w-full rounded-xl border border-slate-700"
+            onClick={(e) => e.stopPropagation()}
+          />
+        </div>
+      )}
     </div>
   );
 }

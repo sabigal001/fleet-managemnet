@@ -99,21 +99,25 @@ def generate_fleet_pdf(company, logs, summary: dict, date_label: str) -> bytes:
 
     elements.append(Paragraph("Itemized Approved Logs", section_style))
 
-    table_rows = [["Date", "Truck", "Driver", "Revenue", "Expenses", "Net Profit", "Notes"]]
+    table_rows = [["Date", "Truck", "Title / Notes", "Driver", "Revenue", "Expenses", "Net Profit"]]
     for log in logs:
         plate = log.truck.plate_number
         if log.truck.color:
             plate = f"{plate}\n({log.truck.color})"
-        notes_short = (log.notes or "-")[:48]
+        title_text = (log.title or "").strip()
+        notes_short = (log.notes or "-")[:42]
+        rcpt_count = log.receipts.count()
+        rcpt_tag = f"\n[{rcpt_count} receipt(s)]" if rcpt_count else ""
+        desc = f"{title_text}\n{notes_short}{rcpt_tag}" if title_text else f"{notes_short}{rcpt_tag}"
         table_rows.append(
             [
                 log.log_date.strftime("%Y-%m-%d"),
                 plate,
+                desc[:80],
                 log.driver.full_name,
                 _naira(log.revenue_ngn),
                 _naira(log.expense_ngn),
                 _naira(log.net_profit_ngn),
-                notes_short,
             ]
         )
 
@@ -122,7 +126,7 @@ def generate_fleet_pdf(company, logs, summary: dict, date_label: str) -> bytes:
 
     log_table = Table(
         table_rows,
-        colWidths=[20 * mm, 24 * mm, 28 * mm, 26 * mm, 26 * mm, 26 * mm, 27 * mm],
+        colWidths=[19 * mm, 22 * mm, 36 * mm, 24 * mm, 25 * mm, 25 * mm, 26 * mm],
         repeatRows=1,
     )
     log_table.setStyle(

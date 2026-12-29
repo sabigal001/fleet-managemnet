@@ -71,6 +71,31 @@ export async function apiRequest<T>(
   return data as T;
 }
 
+export async function apiUpload<T>(
+  path: string,
+  formData: FormData,
+  role: "admin" | "driver"
+): Promise<T> {
+  const headers: Record<string, string> = {};
+  const tok = getToken(role);
+  if (tok) headers.Authorization = `Bearer ${tok}`;
+
+  const res = await fetch(`${API_BASE}${path}`, {
+    method: "POST",
+    headers,
+    body: formData,
+  });
+
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const err = new Error(data.detail || `Upload failed (${res.status})`) as ApiError;
+    err.status = res.status;
+    err.code = data.code;
+    throw err;
+  }
+  return data as T;
+}
+
 export async function downloadPdf(queryString: string): Promise<void> {
   const tok = getToken("admin");
   const res = await fetch(`${API_BASE}/api/admin/logs/export-pdf/?${queryString}`, {

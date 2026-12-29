@@ -9,6 +9,7 @@ urlpatterns = [
     path("admin/login/", views.admin_login, name="admin-login"),
     path("admin/me/", views.admin_me, name="admin-me"),
     path("admin/trucks/", views.admin_trucks, name="admin-trucks"),
+    path("admin/trucks/<int:truck_id>/assign/", views.admin_assign_truck, name="admin-assign-truck"),
     path("admin/trucks/<int:truck_id>/reset/", views.admin_reset_truck, name="admin-reset-truck"),
     path("admin/trucks/<int:truck_id>/", views.admin_delete_truck, name="admin-delete-truck"),
     path("admin/drivers/", views.admin_drivers, name="admin-drivers"),
@@ -24,5 +25,6 @@ urlpatterns = [
     path("driver/unassigned-trucks/", views.driver_unassigned_trucks, name="driver-unassigned-trucks"),
     path("driver/claim-truck/", views.driver_claim_truck, name="driver-claim-truck"),
     path("driver/logs/", views.driver_logs, name="driver-logs"),
+    path("driver/logs/<int:log_id>/receipts/", views.driver_upload_receipts, name="driver-upload-receipts"),
     path("driver/logs/sync/", views.driver_sync_logs, name="driver-sync-logs"),
 ]

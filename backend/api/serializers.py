@@ -1,6 +1,6 @@
 from rest_framework import serializers
 
-from .models import AdminUser, Company, DailyLog, Driver, Truck
+from .models import AdminUser, Company, DailyLog, Driver, LogReceipt, Truck
 
 
 class CompanySerializer(serializers.ModelSerializer):
@@ -20,6 +20,7 @@ class AdminUserSerializer(serializers.ModelSerializer):
 
 
 class TruckSerializer(serializers.ModelSerializer):
+    assigned_driver_id = serializers.IntegerField(read_only=True, allow_null=True)
     assigned_driver_name = serializers.SerializerMethodField()
     assigned_driver_phone = serializers.SerializerMethodField()
 
@@ -31,24 +32,30 @@ class TruckSerializer(serializers.ModelSerializer):
             "color",
             "is_assigned",
             "assigned_at",
+            "assigned_driver_id",
             "assigned_driver_name",
             "assigned_driver_phone",
             "created_at",
         ]
 
     def get_assigned_driver_name(self, obj):
-        driver = getattr(obj, "assigned_driver", None)
-        return driver.full_name if driver else None
+        return obj.assigned_driver.full_name if obj.assigned_driver else None
 
     def get_assigned_driver_phone(self, obj):
-        driver = getattr(obj, "assigned_driver", None)
-        return driver.phone if driver else None
+        return obj.assigned_driver.phone if obj.assigned_driver else None
+
+
+class CompactTruckSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Truck
+        fields = ["id", "plate_number", "color", "is_assigned"]
 
 
 class DriverSerializer(serializers.ModelSerializer):
     company_code = serializers.CharField(source="company.company_code", read_only=True)
     company_name = serializers.CharField(source="company.name", read_only=True)
-    assigned_truck = TruckSerializer(read_only=True)
+    assigned_trucks = CompactTruckSerializer(many=True, read_only=True)
+    assigned_truck = serializers.SerializerMethodField()
 
     class Meta:
         model = Driver
@@ -59,9 +66,30 @@ class DriverSerializer(serializers.ModelSerializer):
             "phone",
             "company_code",
             "company_name",
+            "assigned_trucks",
             "assigned_truck",
             "created_at",
         ]
+
+    def get_assigned_truck(self, obj):
+        first = obj.assigned_trucks.order_by("plate_number").first()
+        return CompactTruckSerializer(first).data if first else None
+
+
+class LogReceiptSerializer(serializers.ModelSerializer):
+    url = serializers.SerializerMethodField()
+
+    class Meta:
+        model = LogReceipt
+        fields = ["id", "url", "original_name", "uploaded_at"]
+
+    def get_url(self, obj):
+        if not obj.file:
+            return ""
+        request = self.context.get("request")
+        if request is not None:
+            return request.build_absolute_uri(obj.file.url)
+        return obj.file.url
 
 
 class DailyLogSerializer(serializers.ModelSerializer):
@@ -69,6 +97,7 @@ class DailyLogSerializer(serializers.ModelSerializer):
     driver_phone = serializers.CharField(source="driver.phone", read_only=True)
     plate_number = serializers.CharField(source="truck.plate_number", read_only=True)
     truck_color = serializers.CharField(source="truck.color", read_only=True)
+    receipts = LogReceiptSerializer(many=True, read_only=True)
 
     class Meta:
         model = DailyLog
@@ -80,6 +109,7 @@ class DailyLogSerializer(serializers.ModelSerializer):
             "truck",
             "plate_number",
             "truck_color",
+            "title",
             "log_date",
             "revenue_ngn",
             "expense_ngn",
@@ -88,6 +118,7 @@ class DailyLogSerializer(serializers.ModelSerializer):
             "status",
             "rejection_reason",
             "client_offline_id",
+            "receipts",
             "reviewed_at",
             "created_at",
         ]

@@ -9,7 +9,8 @@ from django.db.models import Count, Sum
 from django.http import HttpResponse
 from django.utils import timezone
 from rest_framework import status
-from rest_framework.decorators import api_view
+from rest_framework.decorators import api_view, parser_classes
+from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
 from rest_framework.response import Response
 
 from .auth import create_token, require_admin, require_driver
@@ -18,6 +19,7 @@ from .models import (
     Company,
     DailyLog,
     Driver,
+    LogReceipt,
     TRUCK_COLOR_CHOICES,
     Truck,
 )
@@ -55,7 +57,7 @@ def _parse_date(value: str | None) -> date | None:
 
 
 def _filter_logs(company: Company, params):
-    qs = DailyLog.objects.select_related("driver", "truck").filter(company=company)
+    qs = DailyLog.objects.select_related("driver", "truck").prefetch_related("receipts").filter(company=company)
 
     status_filter = (params.get("status") or "").strip().upper()
     if status_filter in ("PENDING", "APPROVED", "REJECTED"):
@@ -202,7 +204,6 @@ def admin_trucks(request):
             }
         )
 
-    # POST: accept single `plate_number` or bulk `plate_numbers` (comma/newline string or list)
     raw_plates = []
     if request.data.get("plate_number"):
         raw_plates.append(str(request.data.get("plate_number")))
@@ -239,10 +240,10 @@ def admin_trucks(request):
             status=status.HTTP_403_FORBIDDEN,
         )
 
-    created = []
-    for plate in new_plates:
-        created.append(Truck.objects.create(company=company, plate_number=plate, is_assigned=False, color=None))
-
+    created = [
+        Truck.objects.create(company=company, plate_number=plate, color=None, assigned_driver=None)
+        for plate in new_plates
+    ]
     skipped = [p for p in cleaned if p in existing_plates]
     return Response(
         {
@@ -255,20 +256,40 @@ def admin_trucks(request):
 
 @api_view(["POST"])
 @require_admin
+def admin_assign_truck(request, truck_id: int):
+    """Assign (or reassign) a truck to a driver — supports 2+ trucks per driver."""
+    truck = Truck.objects.filter(id=truck_id, company=request.company).first()
+    if not truck:
+        return Response({"detail": "Truck not found."}, status=status.HTTP_404_NOT_FOUND)
+
+    driver_id = request.data.get("driver_id")
+    color = (request.data.get("color") or "").strip().title()
+
+    if not driver_id:
+        return Response({"detail": "driver_id is required."}, status=status.HTTP_400_BAD_REQUEST)
+    driver = Driver.objects.filter(id=driver_id, company=request.company).first()
+    if not driver:
+        return Response({"detail": "Driver not found."}, status=status.HTTP_404_NOT_FOUND)
+
+    if color and color in VALID_COLORS:
+        truck.color = color
+    truck.assigned_driver = driver
+    truck.assigned_at = timezone.now()
+    truck.save()
+    return Response({"truck": TruckSerializer(truck).data, "detail": f"Assigned {truck.plate_number} to {driver.full_name}."})
+
+
+@api_view(["POST"])
+@require_admin
 def admin_reset_truck(request, truck_id: int):
     truck = Truck.objects.filter(id=truck_id, company=request.company).first()
     if not truck:
         return Response({"detail": "Truck not found."}, status=status.HTTP_404_NOT_FOUND)
 
-    with transaction.atomic():
-        driver = Driver.objects.filter(assigned_truck=truck).first()
-        if driver:
-            driver.assigned_truck = None
-            driver.save(update_fields=["assigned_truck"])
-        truck.is_assigned = False
-        truck.color = None
-        truck.assigned_at = None
-        truck.save(update_fields=["is_assigned", "color", "assigned_at"])
+    truck.assigned_driver = None
+    truck.color = None
+    truck.assigned_at = None
+    truck.save()
 
     return Response({"truck": TruckSerializer(truck).data, "detail": "Truck assignment reset successfully."})
 
@@ -286,7 +307,7 @@ def admin_delete_truck(request, truck_id: int):
 @api_view(["GET"])
 @require_admin
 def admin_drivers(request):
-    drivers = Driver.objects.select_related("assigned_truck", "company").filter(company=request.company)
+    drivers = Driver.objects.prefetch_related("assigned_trucks").select_related("company").filter(company=request.company)
     return Response({"drivers": DriverSerializer(drivers, many=True).data})
 
 
@@ -300,7 +321,7 @@ def admin_logs(request):
 
     return Response(
         {
-            "logs": DailyLogSerializer(filtered_qs[:200], many=True).data,
+            "logs": DailyLogSerializer(filtered_qs[:200], many=True, context={"request": request}).data,
             "summary": summary,
             "date_label": date_label,
         }
@@ -310,7 +331,12 @@ def admin_logs(request):
 @api_view(["POST"])
 @require_admin
 def admin_review_log(request, log_id: int):
-    log = DailyLog.objects.select_related("driver", "truck").filter(id=log_id, company=request.company).first()
+    log = (
+        DailyLog.objects.select_related("driver", "truck")
+        .prefetch_related("receipts")
+        .filter(id=log_id, company=request.company)
+        .first()
+    )
     if not log:
         return Response({"detail": "Log not found."}, status=status.HTTP_404_NOT_FOUND)
 
@@ -324,7 +350,7 @@ def admin_review_log(request, log_id: int):
     log.reviewed_at = timezone.now()
     log.save(update_fields=["status", "rejection_reason", "reviewed_by", "reviewed_at", "updated_at"])
 
-    return Response({"log": DailyLogSerializer(log).data})
+    return Response({"log": DailyLogSerializer(log, context={"request": request}).data})
 
 
 @api_view(["GET"])
@@ -400,7 +426,8 @@ def driver_login(request):
         return Response({"detail": "Company ID not found."}, status=status.HTTP_404_NOT_FOUND)
 
     driver = (
-        Driver.objects.select_related("company", "assigned_truck")
+        Driver.objects.select_related("company")
+        .prefetch_related("assigned_trucks")
         .filter(company=company, phone=phone)
         .first()
     )
@@ -433,9 +460,9 @@ def driver_unassigned_trucks(request):
 @require_driver
 def driver_claim_truck(request):
     driver = request.driver_user
-    if driver.assigned_truck_id is not None:
+    if driver.assigned_trucks.exists():
         return Response(
-            {"detail": "You have already claimed a truck. Only a Fleet Admin can reset this."},
+            {"detail": "You have already claimed a truck. Only a Fleet Admin can assign additional trucks or reset this."},
             status=status.HTTP_409_CONFLICT,
         )
 
@@ -457,29 +484,53 @@ def driver_claim_truck(request):
             )
 
         truck.color = color
-        truck.is_assigned = True
+        truck.assigned_driver = driver
         truck.assigned_at = timezone.now()
-        truck.save(update_fields=["color", "is_assigned", "assigned_at"])
-
-        driver.assigned_truck = truck
-        driver.save(update_fields=["assigned_truck"])
+        truck.save()
 
     return Response({"driver": DriverSerializer(driver).data})
 
 
-def _create_single_driver_log(driver: Driver, payload: dict) -> tuple[DailyLog | None, str | None, bool]:
-    """
-    Create a log idempotently using client_offline_id.
-    Returns (log, error_message, created_flag).
-    """
-    if not driver.assigned_truck_id:
-        return None, "You must claim your truck before submitting daily logs.", False
+def _resolve_driver_truck(driver: Driver, truck_id_raw) -> tuple[Truck | None, str | None]:
+    assigned = list(driver.assigned_trucks.order_by("plate_number"))
+    if not assigned:
+        return None, "You must claim or be assigned a truck before submitting daily logs."
 
+    if truck_id_raw is not None and str(truck_id_raw).strip() != "":
+        try:
+            tid = int(truck_id_raw)
+        except (TypeError, ValueError):
+            return None, "Invalid truck selection."
+        match = next((t for t in assigned if t.id == tid), None)
+        if not match:
+            return None, "That truck is not assigned to your account."
+        return match, None
+
+    return assigned[0], None
+
+
+def _create_single_driver_log(
+    driver: Driver,
+    payload: dict,
+    files: list | None = None,
+) -> tuple[DailyLog | None, str | None, bool]:
     offline_id = (payload.get("client_offline_id") or "").strip() or None
     if offline_id:
-        existing = DailyLog.objects.filter(client_offline_id=offline_id, driver=driver).first()
+        existing = DailyLog.objects.prefetch_related("receipts").filter(client_offline_id=offline_id, driver=driver).first()
         if existing:
             return existing, None, False
+
+    truck, err = _resolve_driver_truck(driver, payload.get("truck_id"))
+    if err:
+        return None, err, False
+
+    title = (payload.get("title") or "").strip()
+    if not title:
+        return None, "Log title is required (e.g. Lagos to Ibadan Trip).", False
+
+    notes = (payload.get("notes") or "").strip()
+    if len(notes) < 3:
+        return None, "Notes are required — describe the route, fuel stop, or expenses.", False
 
     revenue, err = _parse_decimal(payload.get("revenue_ngn"), "Revenue")
     if err:
@@ -490,12 +541,12 @@ def _create_single_driver_log(driver: Driver, payload: dict) -> tuple[DailyLog |
         return None, err, False
 
     log_date = _parse_date(payload.get("log_date")) or timezone.localdate()
-    notes = (payload.get("notes") or "").strip()
 
     log = DailyLog.objects.create(
         company=driver.company,
         driver=driver,
-        truck=driver.assigned_truck,
+        truck=truck,
+        title=title[:140],
         log_date=log_date,
         revenue_ngn=revenue,
         expense_ngn=expense,
@@ -503,24 +554,53 @@ def _create_single_driver_log(driver: Driver, payload: dict) -> tuple[DailyLog |
         status="PENDING",
         client_offline_id=offline_id,
     )
+
+    if files:
+        for f in files:
+            LogReceipt.objects.create(log=log, file=f, original_name=(getattr(f, "name", "") or "receipt.jpg")[:180])
+
     return log, None, True
 
 
 @api_view(["GET", "POST"])
+@parser_classes([MultiPartParser, FormParser, JSONParser])
 @require_driver
 def driver_logs(request):
     driver = request.driver_user
     if request.method == "GET":
-        logs = DailyLog.objects.select_related("driver", "truck").filter(driver=driver)[:60]
-        return Response({"logs": DailyLogSerializer(logs, many=True).data})
+        logs = (
+            DailyLog.objects.select_related("driver", "truck")
+            .prefetch_related("receipts")
+            .filter(driver=driver)[:60]
+        )
+        return Response({"logs": DailyLogSerializer(logs, many=True, context={"request": request}).data})
 
-    log, err, created = _create_single_driver_log(driver, request.data)
+    receipt_files = request.FILES.getlist("receipts") if hasattr(request, "FILES") else []
+    log, err, created = _create_single_driver_log(driver, request.data, files=receipt_files)
     if err:
         return Response({"detail": err}, status=status.HTTP_400_BAD_REQUEST)
     return Response(
-        {"log": DailyLogSerializer(log).data, "duplicate_ignored": not created},
+        {
+            "log": DailyLogSerializer(log, context={"request": request}).data,
+            "duplicate_ignored": not created,
+        },
         status=status.HTTP_201_CREATED if created else status.HTTP_200_OK,
     )
+
+
+@api_view(["POST"])
+@parser_classes([MultiPartParser, FormParser])
+@require_driver
+def driver_upload_receipts(request, log_id: int):
+    log = DailyLog.objects.filter(id=log_id, driver=request.driver_user).first()
+    if not log:
+        return Response({"detail": "Log not found."}, status=status.HTTP_404_NOT_FOUND)
+    files = request.FILES.getlist("receipts")
+    if not files:
+        return Response({"detail": "Please attach at least one receipt file."}, status=status.HTTP_400_BAD_REQUEST)
+    for f in files:
+        LogReceipt.objects.create(log=log, file=f, original_name=(getattr(f, "name", "") or "receipt.jpg")[:180])
+    return Response({"log": DailyLogSerializer(log, context={"request": request}).data}, status=status.HTTP_201_CREATED)
 
 
 @api_view(["POST"])
@@ -544,7 +624,7 @@ def driver_sync_logs(request):
         {
             "synced_count": len(synced),
             "synced_offline_ids": [l.client_offline_id for l in synced if l.client_offline_id],
-            "logs": DailyLogSerializer(synced, many=True).data,
+            "logs": DailyLogSerializer(synced, many=True, context={"request": request}).data,
             "errors": errors,
         }
     )

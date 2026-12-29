@@ -57,7 +57,8 @@ def require_driver(view_func):
         if not payload or payload.get("role") != "driver":
             return Response({"detail": "Driver authentication required."}, status=status.HTTP_401_UNAUTHORIZED)
         driver = (
-            Driver.objects.select_related("company", "assigned_truck")
+            Driver.objects.select_related("company")
+            .prefetch_related("assigned_trucks")
             .filter(id=payload.get("uid"))
             .first()
         )

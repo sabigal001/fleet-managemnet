@@ -76,40 +76,12 @@ class AdminUser(models.Model):
         return f"{self.email} [{self.company.company_code}]"
 
 
-class Truck(models.Model):
-    company = models.ForeignKey(Company, on_delete=models.CASCADE, related_name="trucks")
-    plate_number = models.CharField(max_length=32, db_index=True)
-    color = models.CharField(max_length=20, choices=TRUCK_COLOR_CHOICES, blank=True, null=True)
-    is_assigned = models.BooleanField(default=False)
-    assigned_at = models.DateTimeField(blank=True, null=True)
-    created_at = models.DateTimeField(auto_now_add=True)
-
-    class Meta:
-        unique_together = ("company", "plate_number")
-        ordering = ["plate_number"]
-
-    def save(self, *args, **kwargs):
-        self.plate_number = self.plate_number.strip().upper()
-        super().save(*args, **kwargs)
-
-    def __str__(self):
-        color_part = f" ({self.color})" if self.color else ""
-        return f"{self.plate_number}{color_part} - {self.company.company_code}"
-
-
 class Driver(models.Model):
     company = models.ForeignKey(Company, on_delete=models.CASCADE, related_name="drivers")
     full_name = models.CharField(max_length=150)
     email = models.EmailField(blank=True, null=True)
     phone = models.CharField(max_length=32, db_index=True)
     passcode_hash = models.CharField(max_length=255)
-    assigned_truck = models.OneToOneField(
-        Truck,
-        on_delete=models.SET_NULL,
-        blank=True,
-        null=True,
-        related_name="assigned_driver",
-    )
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
@@ -126,10 +98,40 @@ class Driver(models.Model):
         return f"{self.full_name} ({self.phone})"
 
 
+class Truck(models.Model):
+    company = models.ForeignKey(Company, on_delete=models.CASCADE, related_name="trucks")
+    plate_number = models.CharField(max_length=32, db_index=True)
+    color = models.CharField(max_length=20, choices=TRUCK_COLOR_CHOICES, blank=True, null=True)
+    is_assigned = models.BooleanField(default=False)
+    assigned_driver = models.ForeignKey(
+        Driver,
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+        related_name="assigned_trucks",
+    )
+    assigned_at = models.DateTimeField(blank=True, null=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        unique_together = ("company", "plate_number")
+        ordering = ["plate_number"]
+
+    def save(self, *args, **kwargs):
+        self.plate_number = self.plate_number.strip().upper()
+        self.is_assigned = self.assigned_driver_id is not None
+        super().save(*args, **kwargs)
+
+    def __str__(self):
+        color_part = f" ({self.color})" if self.color else ""
+        return f"{self.plate_number}{color_part} - {self.company.company_code}"
+
+
 class DailyLog(models.Model):
     company = models.ForeignKey(Company, on_delete=models.CASCADE, related_name="logs")
     driver = models.ForeignKey(Driver, on_delete=models.CASCADE, related_name="logs")
     truck = models.ForeignKey(Truck, on_delete=models.CASCADE, related_name="logs")
+    title = models.CharField(max_length=140, blank=True, default="")
     log_date = models.DateField(default=timezone.localdate, db_index=True)
     revenue_ngn = models.DecimalField(max_digits=12, decimal_places=2, default=Decimal("0.00"))
     expense_ngn = models.DecimalField(max_digits=12, decimal_places=2, default=Decimal("0.00"))
@@ -157,4 +159,18 @@ class DailyLog(models.Model):
         super().save(*args, **kwargs)
 
     def __str__(self):
-        return f"{self.truck.plate_number} | {self.log_date} | {self.status}"
+        label = self.title or self.truck.plate_number
+        return f"{label} | {self.log_date} | {self.status}"
+
+
+class LogReceipt(models.Model):
+    log = models.ForeignKey(DailyLog, on_delete=models.CASCADE, related_name="receipts")
+    file = models.FileField(upload_to="receipts/%Y/%m/")
+    original_name = models.CharField(max_length=180, blank=True, default="")
+    uploaded_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["uploaded_at"]
+
+    def __str__(self):
+        return f"Receipt #{self.id} for Log #{self.log_id}"
