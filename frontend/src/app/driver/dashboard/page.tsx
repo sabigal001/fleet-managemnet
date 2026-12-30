@@ -24,6 +24,7 @@ import {
 } from "@/lib/offlineQueue";
 import { TruckBadge } from "@/components/TruckBadge";
 import { StatusBadge } from "@/components/StatusBadge";
+import { CustomFieldsInput, type CustomFieldDef } from "@/components/CustomFieldsInput";
 
 interface AssignedTruck {
   id: number;
@@ -57,6 +58,8 @@ interface DriverLog {
   expense_ngn: string;
   net_profit_ngn: string;
   notes: string;
+  custom_data?: Record<string, string>;
+  logged_by_admin_email?: string | null;
   status: "PENDING" | "APPROVED" | "REJECTED";
   rejection_reason: string;
   receipts: ReceiptInfo[];
@@ -80,6 +83,8 @@ export default function DriverDashboardPage() {
   const [syncing, setSyncing] = useState(false);
 
   // Form fields
+  const [customFields, setCustomFields] = useState<CustomFieldDef[]>([]);
+  const [customValues, setCustomValues] = useState<Record<string, string>>({});
   const [title, setTitle] = useState("");
   const [logDate, setLogDate] = useState(() => new Date().toISOString().slice(0, 10));
   const [revenue, setRevenue] = useState("");
@@ -101,7 +106,7 @@ export default function DriverDashboardPage() {
   const loadDriverData = useCallback(async () => {
     try {
       const [meRes, logsRes] = await Promise.all([
-        apiRequest<{ driver: DriverInfo }>("/api/driver/me/", { role: "driver" }),
+        apiRequest<{ driver: DriverInfo; custom_fields?: CustomFieldDef[] }>("/api/driver/me/", { role: "driver" }),
         apiRequest<{ logs: DriverLog[] }>("/api/driver/logs/", { role: "driver" }),
       ]);
       const list =
@@ -115,10 +120,12 @@ export default function DriverDashboardPage() {
         return;
       }
       setDriver(meRes.driver);
+      setCustomFields(meRes.custom_fields || []);
       setSelectedTruckId((prev) => (prev && list.some((t) => t.id === prev) ? prev : list[0].id));
       setLogs(logsRes.logs);
       try {
         localStorage.setItem("fleetlog_cached_driver", JSON.stringify(meRes.driver));
+        localStorage.setItem("fleetlog_cached_custom_fields", JSON.stringify(meRes.custom_fields || []));
       } catch {
         // ignore
       }
@@ -136,6 +143,8 @@ export default function DriverDashboardPage() {
             const first = parsed.assigned_trucks?.[0] ?? parsed.assigned_truck;
             if (first) setSelectedTruckId(first.id);
           }
+          const cachedFields = localStorage.getItem("fleetlog_cached_custom_fields");
+          if (cachedFields) setCustomFields(JSON.parse(cachedFields));
         } catch {
           // ignore
         }
@@ -159,6 +168,9 @@ export default function DriverDashboardPage() {
         fd.append("revenue_ngn", item.revenue_ngn);
         fd.append("expense_ngn", item.expense_ngn);
         fd.append("notes", item.notes || "Submitted offline");
+        if (item.custom_data) {
+          fd.append("custom_data", JSON.stringify(item.custom_data));
+        }
         if (item.receipts && item.receipts.length > 0) {
           for (const r of item.receipts) {
             fd.append("receipts", r.blob, r.name);
@@ -240,6 +252,7 @@ export default function DriverDashboardPage() {
     setRevenue("");
     setExpense("");
     setNotes("");
+    setCustomValues({});
     receipts.forEach((r) => URL.revokeObjectURL(r.previewUrl));
     setReceipts([]);
   };
@@ -255,6 +268,12 @@ export default function DriverDashboardPage() {
     if (notes.trim().length < 3) {
       setBanner({ text: "Notes are required — describe the route, fuel stop, or repairs.", tone: "err" });
       return;
+    }
+    for (const cf of customFields.filter((f) => f.is_active && f.is_required)) {
+      if (!(customValues[cf.field_key] || "").trim()) {
+        setBanner({ text: `"${cf.label}" is required.`, tone: "err" });
+        return;
+      }
     }
     const revNum = Number(revenue);
     const expNum = Number(expense || "0");
@@ -282,6 +301,7 @@ export default function DriverDashboardPage() {
         revenue_ngn: String(revNum),
         expense_ngn: String(expNum),
         notes: notes.trim(),
+        custom_data: customValues,
         queued_at: new Date().toISOString(),
         receipts: queuedReceipts,
       });
@@ -308,6 +328,7 @@ export default function DriverDashboardPage() {
       fd.append("revenue_ngn", String(revNum));
       fd.append("expense_ngn", String(expNum));
       fd.append("notes", notes.trim());
+      fd.append("custom_data", JSON.stringify(customValues));
       for (const r of receipts) {
         fd.append("receipts", r.file, r.file.name);
       }
@@ -504,6 +525,12 @@ export default function DriverDashboardPage() {
             />
           </div>
 
+          <CustomFieldsInput
+            fields={customFields}
+            values={customValues}
+            onChange={(key, val) => setCustomValues((prev) => ({ ...prev, [key]: val }))}
+          />
+
           {/* Unlimited Compressed Receipts Upload */}
           <div className="space-y-2.5">
             <div className="flex items-center justify-between">
@@ -617,9 +644,26 @@ export default function DriverDashboardPage() {
                       <StatusBadge status={log.status} />
                       <span className="font-mono text-slate-400">{log.log_date}</span>
                       <span className="font-mono text-[10px] text-slate-400">{log.plate_number}</span>
+                      {log.logged_by_admin_email && (
+                        <span className="text-[10px] px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-300 border border-amber-500/30">
+                          Logged by Admin
+                        </span>
+                      )}
                     </div>
                     {log.title && <p className="font-bold text-sm text-white">{log.title}</p>}
                     {log.notes && <p className="text-slate-300">{log.notes}</p>}
+                    {log.custom_data && Object.keys(log.custom_data).length > 0 && (
+                      <div className="flex flex-wrap gap-1.5 pt-1">
+                        {Object.entries(log.custom_data).map(([k, v]) => (
+                          <span
+                            key={k}
+                            className="text-[11px] px-2 py-0.5 rounded-md bg-black border border-slate-800 text-slate-300"
+                          >
+                            <strong className="text-slate-400">{k}:</strong> {String(v)}
+                          </span>
+                        ))}
+                      </div>
+                    )}
                     {log.rejection_reason && (
                       <p className="text-red-400">Reason: {log.rejection_reason}</p>
                     )}

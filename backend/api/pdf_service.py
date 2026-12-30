@@ -106,9 +106,14 @@ def generate_fleet_pdf(company, logs, summary: dict, date_label: str) -> bytes:
             plate = f"{plate}\n({log.truck.color})"
         title_text = (log.title or "").strip()
         notes_short = (log.notes or "-")[:42]
+        custom_bits = []
+        if getattr(log, "custom_data", None):
+            for k, v in list(log.custom_data.items())[:3]:
+                custom_bits.append(f"{k}: {v}")
+        custom_str = f"\n{', '.join(custom_bits)}" if custom_bits else ""
         rcpt_count = log.receipts.count()
         rcpt_tag = f"\n[{rcpt_count} receipt(s)]" if rcpt_count else ""
-        desc = f"{title_text}\n{notes_short}{rcpt_tag}" if title_text else f"{notes_short}{rcpt_tag}"
+        desc = f"{title_text}\n{notes_short}{custom_str}{rcpt_tag}" if title_text else f"{notes_short}{custom_str}{rcpt_tag}"
         table_rows.append(
             [
                 log.log_date.strftime("%Y-%m-%d"),

@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
@@ -17,11 +17,17 @@ import {
   X,
   Image as ImageIcon,
   History,
+  PhoneCall,
+  SlidersHorizontal,
+  Camera,
+  UserPlus,
 } from "lucide-react";
-import { apiRequest, clearToken, downloadPdf, getToken } from "@/lib/api";
+import { apiRequest, apiUpload, clearToken, downloadPdf, getToken } from "@/lib/api";
 import { formatNaira, TRUCK_COLORS } from "@/lib/format";
+import { compressReceiptImage } from "@/lib/imageCompress";
 import { TruckBadge } from "@/components/TruckBadge";
 import { StatusBadge } from "@/components/StatusBadge";
+import { CustomFieldsInput, type CustomFieldDef } from "@/components/CustomFieldsInput";
 
 interface CompanyInfo {
   id: number;
@@ -67,6 +73,8 @@ interface LogItem {
   expense_ngn: string;
   net_profit_ngn: string;
   notes: string;
+  custom_data?: Record<string, string>;
+  logged_by_admin_email?: string | null;
   status: "PENDING" | "APPROVED" | "REJECTED";
   rejection_reason: string;
   receipts: ReceiptItem[];
@@ -82,16 +90,26 @@ interface Summary {
   filtered_count: number;
 }
 
+const PRESET_FIELDS: { label: string; field_type: "text" | "number" | "boolean"; is_required: boolean }[] = [
+  { label: "Load / Cargo", field_type: "text", is_required: false },
+  { label: "Waybill Number", field_type: "text", is_required: false },
+  { label: "Diesel (Litres)", field_type: "number", is_required: false },
+  { label: "Origin → Destination", field_type: "text", is_required: false },
+  { label: "Road / Toll Expenses", field_type: "number", is_required: false },
+];
+
 export default function AdminDashboardPage() {
   const router = useRouter();
-  const [tab, setTab] = useState<"queue" | "history" | "fleet" | "drivers">("queue");
+  const [tab, setTab] = useState<"queue" | "history" | "fleet" | "drivers" | "fields">("queue");
   const [queueFilter, setQueueFilter] = useState<"PENDING" | "REJECTED">("PENDING");
   const [company, setCompany] = useState<CompanyInfo | null>(null);
   const [freeLimit, setFreeLimit] = useState(2);
   const [freeDriverLimit, setFreeDriverLimit] = useState(2);
   const [upgradeModalOpen, setUpgradeModalOpen] = useState(false);
+  const [upgradeModalReason, setUpgradeModalReason] = useState<"truck" | "driver">("truck");
   const [trucks, setTrucks] = useState<TruckItem[]>([]);
   const [drivers, setDrivers] = useState<DriverItem[]>([]);
+  const [customFields, setCustomFields] = useState<CustomFieldDef[]>([]);
   const [logs, setLogs] = useState<LogItem[]>([]);
   const [summary, setSummary] = useState<Summary>({
     total_revenue: 0,
@@ -122,6 +140,33 @@ export default function AdminDashboardPage() {
   const [exporting, setExporting] = useState(false);
   const [loading, setLoading] = useState(true);
 
+  // Add Nokia-phone Driver form
+  const [newDriverName, setNewDriverName] = useState("");
+  const [newDriverPhone, setNewDriverPhone] = useState("");
+  const [newDriverTruckId, setNewDriverTruckId] = useState("");
+  const [addingDriver, setAddingDriver] = useState(false);
+
+  // Custom Field Builder state
+  const [cfLabel, setCfLabel] = useState("");
+  const [cfType, setCfType] = useState<"text" | "number" | "boolean">("text");
+  const [cfRequired, setCfRequired] = useState(false);
+  const [addingField, setAddingField] = useState(false);
+
+  // Log-for-Driver Modal (for Nokia / feature-phone call-ins)
+  const [logModalOpen, setLogModalOpen] = useState(false);
+  const [lfDriverId, setLfDriverId] = useState("");
+  const [lfTruckId, setLfTruckId] = useState("");
+  const [lfTitle, setLfTitle] = useState("");
+  const [lfDate, setLfDate] = useState(() => new Date().toISOString().slice(0, 10));
+  const [lfRevenue, setLfRevenue] = useState("");
+  const [lfExpense, setLfExpense] = useState("");
+  const [lfNotes, setLfNotes] = useState("");
+  const [lfCustomValues, setLfCustomValues] = useState<Record<string, string>>({});
+  const [lfAutoApprove, setLfAutoApprove] = useState(true);
+  const [lfReceipts, setLfReceipts] = useState<File[]>([]);
+  const [lfSaving, setLfSaving] = useState(false);
+  const lfFileRef = useRef<HTMLInputElement>(null);
+
   const buildLogQuery = useCallback(() => {
     const p = new URLSearchParams();
     if (tab === "history") {
@@ -141,12 +186,13 @@ export default function AdminDashboardPage() {
   const loadAll = useCallback(async () => {
     try {
       const [meRes, truckRes, driverRes, logRes] = await Promise.all([
-        apiRequest<{ admin: { company: CompanyInfo }; free_tier_max_trucks: number; free_tier_max_drivers?: number }>("/api/admin/me/", {
-          role: "admin",
-        }),
-        apiRequest<{ trucks: TruckItem[]; free_tier_max_trucks: number }>("/api/admin/trucks/", {
-          role: "admin",
-        }),
+        apiRequest<{
+          admin: { company: CompanyInfo };
+          free_tier_max_trucks: number;
+          free_tier_max_drivers?: number;
+          custom_fields?: CustomFieldDef[];
+        }>("/api/admin/me/", { role: "admin" }),
+        apiRequest<{ trucks: TruckItem[] }>("/api/admin/trucks/", { role: "admin" }),
         apiRequest<{ drivers: DriverItem[] }>("/api/admin/drivers/", { role: "admin" }),
         apiRequest<{ logs: LogItem[]; summary: Summary }>(`/api/admin/logs/?${buildLogQuery()}`, {
           role: "admin",
@@ -155,6 +201,7 @@ export default function AdminDashboardPage() {
       setCompany(meRes.admin.company);
       setFreeLimit(meRes.free_tier_max_trucks);
       if (meRes.free_tier_max_drivers) setFreeDriverLimit(meRes.free_tier_max_drivers);
+      setCustomFields(meRes.custom_fields || []);
       setTrucks(truckRes.trucks);
       setDrivers(driverRes.drivers);
       setLogs(logRes.logs);
@@ -202,12 +249,173 @@ export default function AdminDashboardPage() {
       setMessage({ text: `Added ${res.created.length} truck(s)${skippedText}.`, tone: "ok" });
       loadAll();
     } catch (err) {
-      const apiErr = err as { code?: string; status?: number; message?: string };
+      const apiErr = err as { code?: string; status?: number };
       if (apiErr.code === "FREE_TIER_LIMIT" || apiErr.status === 403) {
+        setUpgradeModalReason("truck");
         setUpgradeModalOpen(true);
       } else {
         setMessage({ text: err instanceof Error ? err.message : "Could not add trucks.", tone: "err" });
       }
+    }
+  };
+
+  const handleAddDriver = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newDriverName.trim() || !newDriverPhone.trim()) return;
+    setAddingDriver(true);
+    setMessage(null);
+    try {
+      await apiRequest("/api/admin/drivers/", {
+        method: "POST",
+        role: "admin",
+        body: {
+          full_name: newDriverName.trim(),
+          phone: newDriverPhone.trim(),
+          truck_id: newDriverTruckId ? Number(newDriverTruckId) : undefined,
+        },
+      });
+      setNewDriverName("");
+      setNewDriverPhone("");
+      setNewDriverTruckId("");
+      setMessage({ text: "Driver added! You can log trips for them anytime.", tone: "ok" });
+      loadAll();
+    } catch (err) {
+      const apiErr = err as { code?: string; status?: number };
+      if (apiErr.code === "FREE_TIER_DRIVER_LIMIT" || apiErr.status === 403) {
+        setUpgradeModalReason("driver");
+        setUpgradeModalOpen(true);
+      } else {
+        setMessage({ text: err instanceof Error ? err.message : "Could not add driver.", tone: "err" });
+      }
+    } finally {
+      setAddingDriver(false);
+    }
+  };
+
+  const openLogForDriverModal = (preselectedDriverId?: number) => {
+    if (drivers.length === 0) {
+      setTab("drivers");
+      setMessage({ text: "Add a driver first, then you can log trips for them.", tone: "err" });
+      return;
+    }
+    const targetId = preselectedDriverId || drivers[0].id;
+    const drv = drivers.find((d) => d.id === targetId) || drivers[0];
+    setLfDriverId(String(drv.id));
+    const defaultTruck = drv.assigned_trucks?.[0]?.id || trucks[0]?.id;
+    setLfTruckId(defaultTruck ? String(defaultTruck) : "");
+    setLfTitle("");
+    setLfDate(new Date().toISOString().slice(0, 10));
+    setLfRevenue("");
+    setLfExpense("");
+    setLfNotes("");
+    setLfCustomValues({});
+    setLfAutoApprove(true);
+    setLfReceipts([]);
+    setLogModalOpen(true);
+  };
+
+  const handleDriverChangeInModal = (nextDriverId: string) => {
+    setLfDriverId(nextDriverId);
+    const drv = drivers.find((d) => String(d.id) === nextDriverId);
+    if (drv?.assigned_trucks?.length) {
+      setLfTruckId(String(drv.assigned_trucks[0].id));
+    } else if (trucks.length > 0) {
+      setLfTruckId(String(trucks[0].id));
+    }
+  };
+
+  const handleLfFiles = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const raw = Array.from(e.target.files || []);
+    if (!raw.length) return;
+    const compressed: File[] = [];
+    for (const f of raw) {
+      compressed.push(await compressReceiptImage(f));
+    }
+    setLfReceipts((prev) => [...prev, ...compressed]);
+    if (lfFileRef.current) lfFileRef.current.value = "";
+  };
+
+  const handleSubmitAdminLog = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!lfDriverId || !lfTruckId) {
+      setMessage({ text: "Please select both a driver and a truck.", tone: "err" });
+      return;
+    }
+    setLfSaving(true);
+    try {
+      const fd = new FormData();
+      fd.append("driver_id", lfDriverId);
+      fd.append("truck_id", lfTruckId);
+      fd.append("title", lfTitle.trim());
+      fd.append("log_date", lfDate);
+      fd.append("revenue_ngn", lfRevenue);
+      fd.append("expense_ngn", lfExpense || "0");
+      fd.append("notes", lfNotes.trim());
+      fd.append("custom_data", JSON.stringify(lfCustomValues));
+      fd.append("auto_approve", String(lfAutoApprove));
+      for (const file of lfReceipts) {
+        fd.append("receipts", file, file.name);
+      }
+
+      await apiUpload("/api/admin/logs/create-for-driver/", fd, "admin");
+      setLogModalOpen(false);
+      setMessage({
+        text: lfAutoApprove ? "Trip logged & approved to History!" : "Trip saved to Pending Queue.",
+        tone: "ok",
+      });
+      loadAll();
+    } catch (err) {
+      setMessage({ text: err instanceof Error ? err.message : "Could not save trip.", tone: "err" });
+    } finally {
+      setLfSaving(false);
+    }
+  };
+
+  const handleCreateCustomField = async (
+    label: string,
+    fieldType: "text" | "number" | "boolean",
+    isRequired: boolean
+  ) => {
+    if (!label.trim()) return;
+    setAddingField(true);
+    setMessage(null);
+    try {
+      await apiRequest("/api/admin/custom-fields/", {
+        method: "POST",
+        role: "admin",
+        body: { label: label.trim(), field_type: fieldType, is_required: isRequired },
+      });
+      setCfLabel("");
+      setCfType("text");
+      setCfRequired(false);
+      setMessage({ text: `Added "${label.trim()}" to driver log form.`, tone: "ok" });
+      loadAll();
+    } catch (err) {
+      setMessage({ text: err instanceof Error ? err.message : "Could not add custom field.", tone: "err" });
+    } finally {
+      setAddingField(false);
+    }
+  };
+
+  const handleToggleCustomField = async (field: CustomFieldDef, patch: Partial<CustomFieldDef>) => {
+    try {
+      await apiRequest(`/api/admin/custom-fields/${field.id}/`, {
+        method: "PATCH",
+        role: "admin",
+        body: patch,
+      });
+      loadAll();
+    } catch (err) {
+      setMessage({ text: err instanceof Error ? err.message : "Update failed.", tone: "err" });
+    }
+  };
+
+  const handleDeleteCustomField = async (id: number) => {
+    try {
+      await apiRequest(`/api/admin/custom-fields/${id}/`, { method: "DELETE", role: "admin" });
+      loadAll();
+    } catch (err) {
+      setMessage({ text: err instanceof Error ? err.message : "Delete failed.", tone: "err" });
     }
   };
 
@@ -278,22 +486,36 @@ export default function AdminDashboardPage() {
   };
 
   const renderLogCard = (log: LogItem) => (
-    <div
-      key={log.id}
-      className="rounded-2xl border border-slate-800 bg-card p-4 space-y-3"
-    >
+    <div key={log.id} className="rounded-2xl border border-slate-800 bg-card p-4 space-y-3">
       <div className="flex flex-col md:flex-row md:items-start justify-between gap-4">
         <div className="space-y-1.5 min-w-0">
           <div className="flex flex-wrap items-center gap-2">
             <TruckBadge plateNumber={log.plate_number} color={log.truck_color} />
             <StatusBadge status={log.status} />
             <span className="text-xs font-mono text-slate-400">{log.log_date}</span>
+            {log.logged_by_admin_email && (
+              <span className="text-[10px] px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-300 border border-amber-500/30 font-semibold">
+                Logged by Admin
+              </span>
+            )}
           </div>
           {log.title && <h3 className="text-base font-bold text-white">{log.title}</h3>}
           <p className="text-xs text-slate-300">
             Driver: <strong className="text-white">{log.driver_name}</strong> ({log.driver_phone})
           </p>
           {log.notes && <p className="text-xs text-slate-300 leading-relaxed">{log.notes}</p>}
+          {log.custom_data && Object.keys(log.custom_data).length > 0 && (
+            <div className="flex flex-wrap gap-1.5 pt-1">
+              {Object.entries(log.custom_data).map(([k, v]) => (
+                <span
+                  key={k}
+                  className="text-[11px] px-2.5 py-0.5 rounded-md bg-black border border-slate-800 text-slate-300"
+                >
+                  <strong className="text-amber-400">{k}:</strong> {String(v)}
+                </span>
+              ))}
+            </div>
+          )}
           {log.rejection_reason && (
             <p className="text-xs text-red-400">Rejection reason: {log.rejection_reason}</p>
           )}
@@ -339,7 +561,6 @@ export default function AdminDashboardPage() {
         </div>
       </div>
 
-      {/* Receipt Thumbnails */}
       {log.receipts && log.receipts.length > 0 && (
         <div className="pt-2 border-t border-slate-800/80 flex items-center gap-2 overflow-x-auto">
           <span className="inline-flex items-center gap-1 text-[11px] text-slate-400 shrink-0 mr-1">
@@ -469,7 +690,7 @@ export default function AdminDashboardPage() {
           </div>
         </section>
 
-        {/* Tabs */}
+        {/* Tabs + Quick "+ Log for Driver" Action */}
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 pb-3">
           <div className="flex flex-wrap gap-2">
             <button
@@ -481,7 +702,7 @@ export default function AdminDashboardPage() {
                   : "bg-card border border-slate-800 text-slate-300 hover:border-slate-600"
               }`}
             >
-              Pending Queue ({summary.pending_count})
+              Pending ({summary.pending_count})
             </button>
             <button
               type="button"
@@ -504,7 +725,7 @@ export default function AdminDashboardPage() {
                   : "bg-card border border-slate-800 text-slate-300 hover:border-slate-600"
               }`}
             >
-              Fleet Trucks ({trucks.length})
+              Trucks ({trucks.length})
             </button>
             <button
               type="button"
@@ -517,19 +738,42 @@ export default function AdminDashboardPage() {
             >
               Drivers ({drivers.length})
             </button>
-          </div>
-
-          {tab === "history" && (
             <button
               type="button"
-              disabled={exporting}
-              onClick={handleExportPdf}
-              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-black text-xs font-bold disabled:opacity-50"
+              onClick={() => setTab("fields")}
+              className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold transition-colors ${
+                tab === "fields"
+                  ? "bg-amber-500 text-black"
+                  : "bg-card border border-slate-800 text-slate-300 hover:border-slate-600"
+              }`}
             >
-              <FileDown className="w-4 h-4" />
-              <span>{exporting ? "Generating..." : "Export Approved PDF"}</span>
+              <SlidersHorizontal className="w-3.5 h-3.5" />
+              Form Fields ({customFields.filter((f) => f.is_active).length})
             </button>
-          )}
+          </div>
+
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              onClick={() => openLogForDriverModal()}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-black text-xs font-bold"
+            >
+              <PhoneCall className="w-3.5 h-3.5" />
+              <span>+ Log for Driver</span>
+            </button>
+
+            {tab === "history" && (
+              <button
+                type="button"
+                disabled={exporting}
+                onClick={handleExportPdf}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-black text-xs font-bold disabled:opacity-50"
+              >
+                <FileDown className="w-4 h-4" />
+                <span>{exporting ? "Generating..." : "Export PDF"}</span>
+              </button>
+            )}
+          </div>
         </div>
 
         {/* PENDING QUEUE & HISTORY TABS */}
@@ -678,19 +922,73 @@ export default function AdminDashboardPage() {
           </div>
         )}
 
-        {/* DRIVERS TAB */}
+        {/* DRIVERS TAB (Includes Add Nokia-Phone Driver) */}
         {tab === "drivers" && (
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-            {drivers.length === 0 ? (
-              <div className="rounded-2xl border border-slate-800 bg-card p-10 text-center text-sm text-slate-400 md:col-span-2">
-                Share Company ID <strong className="font-mono text-amber-400">{company?.company_code}</strong> with drivers to register.
+          <div className="space-y-5">
+            <form onSubmit={handleAddDriver} className="rounded-2xl border border-slate-800 bg-card p-5 space-y-3">
+              <div className="flex items-center gap-2">
+                <UserPlus className="w-4 h-4 text-emerald-400" />
+                <h2 className="text-sm font-bold text-white">Add Driver (No Smartphone Needed)</h2>
               </div>
-            ) : (
-              drivers.map((d) => (
-                <div key={d.id} className="rounded-2xl border border-slate-800 bg-card p-4 space-y-2">
-                  <div className="flex items-center justify-between gap-2">
-                    <p className="font-bold text-sm text-white">{d.full_name}</p>
-                    <span className="font-mono text-xs text-slate-400">{d.phone}</span>
+              <p className="text-xs text-slate-400">
+                For drivers using small Nokia phones who call in their daily report, or share Company ID{" "}
+                <strong className="font-mono text-amber-400">{company?.company_code}</strong> for smartphone signup.
+              </p>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                <input
+                  type="text"
+                  required
+                  value={newDriverName}
+                  onChange={(e) => setNewDriverName(e.target.value)}
+                  placeholder="Driver Full Name"
+                  className="px-3.5 py-2.5 rounded-xl bg-black border border-slate-700 text-xs text-white placeholder:text-slate-600 focus:border-emerald-500 focus:outline-none"
+                />
+                <input
+                  type="tel"
+                  required
+                  value={newDriverPhone}
+                  onChange={(e) => setNewDriverPhone(e.target.value)}
+                  placeholder="Phone Number"
+                  className="px-3.5 py-2.5 rounded-xl bg-black border border-slate-700 text-xs text-white placeholder:text-slate-600 focus:border-emerald-500 focus:outline-none"
+                />
+                <select
+                  value={newDriverTruckId}
+                  onChange={(e) => setNewDriverTruckId(e.target.value)}
+                  className="px-3.5 py-2.5 rounded-xl bg-black border border-slate-700 text-xs text-white"
+                >
+                  <option value="">Assign Truck (Optional)</option>
+                  {trucks.map((t) => (
+                    <option key={t.id} value={String(t.id)}>
+                      {t.plate_number} {t.color ? `(${t.color})` : ""}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <button
+                type="submit"
+                disabled={addingDriver}
+                className="inline-flex items-center gap-1.5 px-5 py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-black text-xs font-bold disabled:opacity-50"
+              >
+                <Plus className="w-4 h-4" />
+                <span>{addingDriver ? "Adding..." : "Add Driver"}</span>
+              </button>
+            </form>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              {drivers.map((d) => (
+                <div key={d.id} className="rounded-2xl border border-slate-800 bg-card p-4 space-y-3">
+                  <div className="flex items-start justify-between gap-2">
+                    <div>
+                      <p className="font-bold text-sm text-white">{d.full_name}</p>
+                      <span className="font-mono text-xs text-slate-400">{d.phone}</span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => openLogForDriverModal(d.id)}
+                      className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-black text-xs font-bold shrink-0"
+                    >
+                      <PhoneCall className="w-3 h-3" /> Log Trip
+                    </button>
                   </div>
                   {d.assigned_trucks && d.assigned_trucks.length > 0 ? (
                     <div className="flex flex-wrap gap-1.5">
@@ -699,16 +997,324 @@ export default function AdminDashboardPage() {
                       ))}
                     </div>
                   ) : (
-                    <span className="text-xs text-amber-400">No truck assigned yet</span>
+                    <span className="text-xs text-amber-400 block">No truck assigned yet</span>
                   )}
                 </div>
-              ))
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* FORM FIELDS TAB (Custom Log Form Editor) */}
+        {tab === "fields" && (
+          <div className="space-y-5">
+            <div className="rounded-2xl border border-slate-800 bg-card p-5 space-y-4">
+              <div>
+                <h2 className="text-sm font-bold text-white">Customize Driver Log Form</h2>
+                <p className="text-xs text-slate-400 mt-1">
+                  Every log already includes <strong>Title, Date, Revenue, Fuel/Expenses, Notes &amp; Receipts</strong>. Add extra fields below if you want drivers (and your call-in form) to capture more details.
+                </p>
+              </div>
+
+              {/* 1-Tap Quick Add Presets */}
+              <div className="space-y-2">
+                <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-400 block">
+                  Quick 1-Tap Additions
+                </span>
+                <div className="flex flex-wrap gap-2">
+                  {PRESET_FIELDS.map((p) => (
+                    <button
+                      key={p.label}
+                      type="button"
+                      disabled={addingField}
+                      onClick={() => handleCreateCustomField(p.label, p.field_type, p.is_required)}
+                      className="px-3 py-1.5 rounded-lg border border-slate-700 bg-black hover:border-amber-500 text-xs text-slate-200 font-medium transition-colors"
+                    >
+                      + {p.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Custom Field Creator */}
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  handleCreateCustomField(cfLabel, cfType, cfRequired);
+                }}
+                className="pt-3 border-t border-slate-800 grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-end"
+              >
+                <div className="sm:col-span-5">
+                  <label className="block text-[11px] text-slate-400 mb-1">Field Label</label>
+                  <input
+                    type="text"
+                    required
+                    value={cfLabel}
+                    onChange={(e) => setCfLabel(e.target.value)}
+                    placeholder="e.g. Tonnage / Bags Carried"
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-black border border-slate-700 text-xs text-white placeholder:text-slate-600 focus:border-amber-500 focus:outline-none"
+                  />
+                </div>
+                <div className="sm:col-span-3">
+                  <label className="block text-[11px] text-slate-400 mb-1">Answer Type</label>
+                  <select
+                    value={cfType}
+                    onChange={(e) => setCfType(e.target.value as "text" | "number" | "boolean")}
+                    className="w-full px-3 py-2.5 rounded-xl bg-black border border-slate-700 text-xs text-white"
+                  >
+                    <option value="text">Text</option>
+                    <option value="number">Number</option>
+                    <option value="boolean">Yes / No</option>
+                  </select>
+                </div>
+                <label className="sm:col-span-2 flex items-center gap-2 py-2.5 text-xs text-slate-300 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={cfRequired}
+                    onChange={(e) => setCfRequired(e.target.checked)}
+                    className="rounded border-slate-600"
+                  />
+                  <span>Required</span>
+                </label>
+                <button
+                  type="submit"
+                  disabled={addingField}
+                  className="sm:col-span-2 py-2.5 px-4 rounded-xl bg-amber-500 hover:bg-amber-400 text-black text-xs font-bold disabled:opacity-50"
+                >
+                  Add Field
+                </button>
+              </form>
+            </div>
+
+            {customFields.length === 0 ? (
+              <div className="rounded-2xl border border-slate-800 bg-card p-8 text-center text-xs text-slate-400">
+                No custom fields added yet. Tap a preset above or create your own!
+              </div>
+            ) : (
+              <div className="space-y-2.5">
+                {customFields.map((f) => (
+                  <div
+                    key={f.id}
+                    className="rounded-2xl border border-slate-800 bg-card p-4 flex flex-wrap items-center justify-between gap-3"
+                  >
+                    <div className="space-y-0.5">
+                      <p className="text-sm font-bold text-white">
+                        {f.label}{" "}
+                        {f.is_required && <span className="text-xs text-red-400 font-semibold">(Required)</span>}
+                      </p>
+                      <p className="text-[11px] font-mono text-slate-400">
+                        Type: {f.field_type === "boolean" ? "Yes / No" : f.field_type}
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => handleToggleCustomField(f, { is_required: !f.is_required })}
+                        className="px-2.5 py-1.5 rounded-lg border border-slate-700 text-[11px] font-semibold text-slate-300 hover:border-slate-500"
+                      >
+                        {f.is_required ? "Make Optional" : "Make Required"}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleToggleCustomField(f, { is_active: !f.is_active })}
+                        className={`px-2.5 py-1.5 rounded-lg text-[11px] font-bold border ${
+                          f.is_active
+                            ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-300"
+                            : "border-slate-700 bg-black text-slate-400"
+                        }`}
+                      >
+                        {f.is_active ? "Active" : "Paused"}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteCustomField(f.id)}
+                        aria-label={`Delete ${f.label}`}
+                        className="p-2 rounded-lg border border-slate-700 text-slate-400 hover:text-red-400 hover:border-red-500/40"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
             )}
           </div>
         )}
       </main>
 
-      {/* Free Tier Truck Limit → Go Pro Modal */}
+      {/* Log Trip on Behalf of Driver Modal (Nokia / Feature-Phone Support) */}
+      {logModalOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4"
+          onClick={() => setLogModalOpen(false)}
+        >
+          <div
+            className="w-full max-w-lg rounded-2xl border border-slate-700 bg-[#0D111A] overflow-hidden shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="h-1.5 w-full bg-amber-500" />
+            <form
+              onSubmit={handleSubmitAdminLog}
+              className="p-5 sm:p-6 space-y-4 max-h-[88vh] overflow-y-auto"
+            >
+              <div className="flex items-start justify-between gap-2">
+                <div>
+                  <span className="text-[10px] font-bold uppercase tracking-wider text-amber-400">
+                    Phone Call-In Entry
+                  </span>
+                  <h3 className="text-lg font-extrabold text-white">Log Trip for Driver</h3>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setLogModalOpen(false)}
+                  aria-label="Close modal"
+                  className="p-1.5 rounded-lg border border-slate-700 text-slate-400 hover:text-white"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-300 mb-1">Driver</label>
+                  <select
+                    required
+                    value={lfDriverId}
+                    onChange={(e) => handleDriverChangeInModal(e.target.value)}
+                    className="w-full px-3 py-2.5 rounded-xl bg-black border border-slate-700 text-xs text-white"
+                  >
+                    {drivers.map((d) => (
+                      <option key={d.id} value={String(d.id)}>
+                        {d.full_name} ({d.phone})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-300 mb-1">Truck Used</label>
+                  <select
+                    required
+                    value={lfTruckId}
+                    onChange={(e) => setLfTruckId(e.target.value)}
+                    className="w-full px-3 py-2.5 rounded-xl bg-black border border-slate-700 text-xs text-white"
+                  >
+                    {trucks.map((t) => (
+                      <option key={t.id} value={String(t.id)}>
+                        {t.plate_number} {t.color ? `(${t.color})` : ""}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-300 mb-1">Trip Title *</label>
+                  <input
+                    type="text"
+                    required
+                    value={lfTitle}
+                    onChange={(e) => setLfTitle(e.target.value)}
+                    placeholder="e.g. Ibadan Cement Run"
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-black border border-slate-700 text-xs text-white"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-300 mb-1">Trip Date *</label>
+                  <input
+                    type="date"
+                    required
+                    value={lfDate}
+                    max={new Date().toISOString().slice(0, 10)}
+                    onChange={(e) => setLfDate(e.target.value)}
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-black border border-slate-700 font-mono text-xs text-white"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-300 mb-1">Revenue (₦) *</label>
+                  <input
+                    type="number"
+                    min="0"
+                    step="any"
+                    required
+                    value={lfRevenue}
+                    onChange={(e) => setLfRevenue(e.target.value)}
+                    placeholder="180000"
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-black border border-slate-700 font-mono text-sm font-bold text-white"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-300 mb-1">Expenses (₦)</label>
+                  <input
+                    type="number"
+                    min="0"
+                    step="any"
+                    value={lfExpense}
+                    onChange={(e) => setLfExpense(e.target.value)}
+                    placeholder="45000"
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-black border border-slate-700 font-mono text-sm font-bold text-amber-300"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-300 mb-1">Notes *</label>
+                <textarea
+                  rows={2}
+                  required
+                  minLength={3}
+                  value={lfNotes}
+                  onChange={(e) => setLfNotes(e.target.value)}
+                  placeholder="What the driver reported on the phone..."
+                  className="w-full px-3.5 py-2.5 rounded-xl bg-black border border-slate-700 text-xs text-white"
+                />
+              </div>
+
+              <CustomFieldsInput
+                fields={customFields}
+                values={lfCustomValues}
+                onChange={(key, val) => setLfCustomValues((prev) => ({ ...prev, [key]: val }))}
+              />
+
+              <div>
+                <input ref={lfFileRef} type="file" accept="image/*" multiple onChange={handleLfFiles} className="hidden" />
+                <button
+                  type="button"
+                  onClick={() => lfFileRef.current?.click()}
+                  className="w-full py-2.5 rounded-xl border border-dashed border-slate-600 text-xs font-semibold text-slate-300 flex items-center justify-center gap-2 hover:border-amber-500"
+                >
+                  <Camera className="w-4 h-4 text-amber-400" />
+                  <span>
+                    {lfReceipts.length > 0 ? `${lfReceipts.length} receipt(s) attached` : "Attach Receipts (Optional)"}
+                  </span>
+                </button>
+              </div>
+
+              <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={lfAutoApprove}
+                  onChange={(e) => setLfAutoApprove(e.target.checked)}
+                />
+                <span>Approve immediately into History</span>
+              </label>
+
+              <button
+                type="submit"
+                disabled={lfSaving}
+                className="w-full py-3 rounded-xl bg-amber-500 hover:bg-amber-400 text-black text-sm font-bold disabled:opacity-50"
+              >
+                {lfSaving ? "Saving Trip..." : "Save Driver Trip"}
+              </button>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Free Tier Limit → Go Pro Modal */}
       {upgradeModalOpen && (
         <div
           className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4"
@@ -726,7 +1332,9 @@ export default function AdminDashboardPage() {
                     Free Plan Limit Reached
                   </span>
                   <h3 className="text-lg font-extrabold text-white mt-0.5">
-                    You can only add {freeLimit} trucks on Free
+                    {upgradeModalReason === "driver"
+                      ? `You can only have ${freeDriverLimit} drivers on Free`
+                      : `You can only add ${freeLimit} trucks on Free`}
                   </h3>
                 </div>
                 <button
@@ -739,8 +1347,8 @@ export default function AdminDashboardPage() {
                 </button>
               </div>
               <p className="text-xs text-slate-300 leading-relaxed">
-                To add your <strong>3rd, 4th, 5th</strong> truck (up to <strong>15 vehicles &amp; 10 drivers</strong>), upgrade to the{" "}
-                <strong className="text-amber-400">Pro Plan for ₦50,000</strong>. Or go <strong>Max (₦150,000)</strong> for unlimited vehicles, unlimited drivers, and a free personal website.
+                Upgrade to <strong className="text-amber-400">Pro (₦50,000)</strong> for up to{" "}
+                <strong>15 vehicles &amp; 10 drivers</strong>, or <strong>Max (₦150,000)</strong> for unlimited vehicles, unlimited drivers, and a free personal website.
               </p>
               <div className="flex flex-col gap-2">
                 <Link
@@ -798,9 +1406,7 @@ export default function AdminDashboardPage() {
       {assignTarget && (
         <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
           <div className="w-full max-w-sm rounded-2xl border border-slate-700 bg-surface p-6 space-y-4">
-            <h3 className="font-bold text-base text-white">
-              Assign {assignTarget.plate_number} to Driver
-            </h3>
+            <h3 className="font-bold text-base text-white">Assign {assignTarget.plate_number} to Driver</h3>
             <div>
               <label className="block text-xs text-slate-300 mb-1">Driver</label>
               <select

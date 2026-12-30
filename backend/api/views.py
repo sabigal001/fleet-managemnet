@@ -17,6 +17,8 @@ from .auth import create_token, require_admin, require_driver
 from .models import (
     AdminUser,
     Company,
+    CUSTOM_FIELD_TYPE_CHOICES,
+    CustomLogField,
     DailyLog,
     Driver,
     LogReceipt,
@@ -27,14 +29,75 @@ from .paystack_service import handle_paystack_event, verify_paystack_signature
 from .pdf_service import generate_fleet_pdf
 from .serializers import (
     AdminUserSerializer,
+    CustomLogFieldSerializer,
     DailyLogSerializer,
     DriverSerializer,
     TruckSerializer,
 )
 
 VALID_COLORS = {c[0] for c in TRUCK_COLOR_CHOICES}
+VALID_FIELD_TYPES = {c[0] for c in CUSTOM_FIELD_TYPE_CHOICES}
 PIN_RE = re.compile(r"^\d{4,6}$")
 PASSCODE_RE = re.compile(r"^\d{4}$")
+
+
+def _slug_field_key(label: str) -> str:
+    base = re.sub(r"[^a-z0-9]+", "_", label.strip().lower()).strip("_")
+    return (base or "field")[:70]
+
+
+def _parse_custom_data(company: Company, raw_value) -> tuple[dict, str | None]:
+    """Validate and normalize custom_data against active CustomLogField definitions."""
+    if raw_value is None or raw_value == "":
+        incoming = {}
+    elif isinstance(raw_value, str):
+        try:
+            incoming = json.loads(raw_value)
+        except ValueError:
+            return {}, "Invalid custom_data JSON."
+    elif isinstance(raw_value, dict):
+        incoming = raw_value
+    else:
+        return {}, "Invalid custom_data format."
+
+    if not isinstance(incoming, dict):
+        return {}, "custom_data must be an object."
+
+    active_fields = list(CustomLogField.objects.filter(company=company, is_active=True))
+    cleaned: dict = {}
+
+    for field in active_fields:
+        raw_val = incoming.get(field.field_key)
+        if raw_val is None:
+            raw_val = incoming.get(field.label)
+
+        if field.field_type == "boolean":
+            if raw_val in (True, "true", "True", "yes", "Yes", "1", 1):
+                cleaned[field.label] = "Yes"
+            elif raw_val in (False, "false", "False", "no", "No", "0", 0):
+                cleaned[field.label] = "No"
+            elif field.is_required:
+                return {}, f"'{field.label}' is required."
+        elif field.field_type == "number":
+            text = "" if raw_val is None else str(raw_val).strip()
+            if not text:
+                if field.is_required:
+                    return {}, f"'{field.label}' is required."
+                continue
+            try:
+                num = Decimal(text)
+            except (InvalidOperation, ValueError):
+                return {}, f"'{field.label}' must be a valid number."
+            cleaned[field.label] = str(num.normalize()) if "." in text else str(num)
+        else:
+            text = "" if raw_val is None else str(raw_val).strip()
+            if not text:
+                if field.is_required:
+                    return {}, f"'{field.label}' is required."
+                continue
+            cleaned[field.label] = text[:300]
+
+    return cleaned, None
 
 
 def _parse_decimal(value, field_name: str) -> tuple[Decimal | None, str | None]:
@@ -187,6 +250,9 @@ def admin_me(request):
             "admin": data,
             "free_tier_max_trucks": settings.FREE_TIER_MAX_TRUCKS,
             "free_tier_max_drivers": settings.FREE_TIER_MAX_DRIVERS,
+            "custom_fields": CustomLogFieldSerializer(
+                CustomLogField.objects.filter(company=request.company), many=True
+            ).data,
         }
     )
 
@@ -305,11 +371,189 @@ def admin_delete_truck(request, truck_id: int):
     return Response(status=status.HTTP_204_NO_CONTENT)
 
 
-@api_view(["GET"])
+@api_view(["GET", "POST"])
 @require_admin
 def admin_drivers(request):
-    drivers = Driver.objects.prefetch_related("assigned_trucks").select_related("company").filter(company=request.company)
-    return Response({"drivers": DriverSerializer(drivers, many=True).data})
+    company = request.company
+    if request.method == "GET":
+        drivers = Driver.objects.prefetch_related("assigned_trucks").select_related("company").filter(company=company)
+        return Response({"drivers": DriverSerializer(drivers, many=True).data})
+
+    # POST: Admin adds a driver directly (ideal for Nokia / feature-phone drivers)
+    full_name = (request.data.get("full_name") or "").strip()
+    phone = (request.data.get("phone") or "").strip()
+    email = (request.data.get("email") or "").strip().lower() or None
+    passcode = str(request.data.get("passcode") or "0000").strip()
+    truck_id = request.data.get("truck_id")
+
+    if not full_name:
+        return Response({"detail": "Driver full name is required."}, status=status.HTTP_400_BAD_REQUEST)
+    if not phone:
+        return Response({"detail": "Driver phone number is required."}, status=status.HTTP_400_BAD_REQUEST)
+    if not PASSCODE_RE.match(passcode):
+        return Response({"detail": "Passcode must be 4 digits."}, status=status.HTTP_400_BAD_REQUEST)
+    if Driver.objects.filter(company=company, phone=phone).exists():
+        return Response({"detail": "A driver with this phone number already exists."}, status=status.HTTP_400_BAD_REQUEST)
+    if not company.is_paid_company and company.drivers.count() >= settings.FREE_TIER_MAX_DRIVERS:
+        return Response(
+            {
+                "detail": (
+                    f"Free plan allows up to {settings.FREE_TIER_MAX_DRIVERS} drivers. "
+                    "Upgrade to Pro (₦50,000) for up to 10 drivers."
+                ),
+                "code": "FREE_TIER_DRIVER_LIMIT",
+            },
+            status=status.HTTP_403_FORBIDDEN,
+        )
+
+    with transaction.atomic():
+        driver = Driver(company=company, full_name=full_name, phone=phone, email=email)
+        driver.set_passcode(passcode)
+        driver.save()
+
+        if truck_id:
+            truck = Truck.objects.filter(id=truck_id, company=company).first()
+            if truck:
+                truck.assigned_driver = driver
+                if not truck.color:
+                    truck.color = "Red"
+                truck.assigned_at = timezone.now()
+                truck.save()
+
+    return Response({"driver": DriverSerializer(driver).data}, status=status.HTTP_201_CREATED)
+
+
+@api_view(["GET", "POST"])
+@require_admin
+def admin_custom_fields(request):
+    company = request.company
+    if request.method == "GET":
+        fields = CustomLogField.objects.filter(company=company)
+        return Response({"custom_fields": CustomLogFieldSerializer(fields, many=True).data})
+
+    label = (request.data.get("label") or "").strip()
+    field_type = (request.data.get("field_type") or "text").strip().lower()
+    is_required = bool(request.data.get("is_required", False))
+
+    if not label:
+        return Response({"detail": "Field label is required."}, status=status.HTTP_400_BAD_REQUEST)
+    if field_type not in VALID_FIELD_TYPES:
+        return Response({"detail": "Field type must be text, number, or boolean."}, status=status.HTTP_400_BAD_REQUEST)
+
+    base_key = _slug_field_key(label)
+    key = base_key
+    suffix = 2
+    while CustomLogField.objects.filter(company=company, field_key=key).exists():
+        key = f"{base_key[:64]}_{suffix}"
+        suffix += 1
+
+    order = CustomLogField.objects.filter(company=company).count() + 1
+    field = CustomLogField.objects.create(
+        company=company,
+        label=label[:80],
+        field_key=key,
+        field_type=field_type,
+        is_required=is_required,
+        is_active=True,
+        sort_order=order,
+    )
+    return Response({"custom_field": CustomLogFieldSerializer(field).data}, status=status.HTTP_201_CREATED)
+
+
+@api_view(["PATCH", "DELETE"])
+@require_admin
+def admin_custom_field_detail(request, field_id: int):
+    field = CustomLogField.objects.filter(id=field_id, company=request.company).first()
+    if not field:
+        return Response({"detail": "Custom field not found."}, status=status.HTTP_404_NOT_FOUND)
+
+    if request.method == "DELETE":
+        field.delete()
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+    if "label" in request.data and str(request.data["label"]).strip():
+        field.label = str(request.data["label"]).strip()[:80]
+    if "field_type" in request.data and str(request.data["field_type"]).strip().lower() in VALID_FIELD_TYPES:
+        field.field_type = str(request.data["field_type"]).strip().lower()
+    if "is_required" in request.data:
+        field.is_required = bool(request.data["is_required"])
+    if "is_active" in request.data:
+        field.is_active = bool(request.data["is_active"])
+    field.save()
+    return Response({"custom_field": CustomLogFieldSerializer(field).data})
+
+
+@api_view(["POST"])
+@parser_classes([MultiPartParser, FormParser, JSONParser])
+@require_admin
+def admin_create_log_for_driver(request):
+    """Allow Fleet Admin to log a trip on behalf of a driver (e.g., Nokia/feature-phone call-ins)."""
+    company = request.company
+    driver_id = request.data.get("driver_id")
+    driver = Driver.objects.prefetch_related("assigned_trucks").filter(id=driver_id, company=company).first()
+    if not driver:
+        return Response({"detail": "Driver not found in your company."}, status=status.HTTP_404_NOT_FOUND)
+
+    truck_id = request.data.get("truck_id")
+    truck = None
+    if truck_id:
+        truck = Truck.objects.filter(id=truck_id, company=company).first()
+        if not truck:
+            return Response({"detail": "Selected truck not found."}, status=status.HTTP_404_NOT_FOUND)
+    else:
+        truck = driver.assigned_trucks.order_by("plate_number").first()
+
+    if not truck:
+        return Response(
+            {"detail": "Please assign or select a truck for this driver first."},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+    title = (request.data.get("title") or "").strip()
+    if not title:
+        return Response({"detail": "Trip / Log title is required."}, status=status.HTTP_400_BAD_REQUEST)
+
+    notes = (request.data.get("notes") or "").strip()
+    if len(notes) < 3:
+        return Response({"detail": "Notes are required (at least 3 characters)."}, status=status.HTTP_400_BAD_REQUEST)
+
+    revenue, err = _parse_decimal(request.data.get("revenue_ngn"), "Revenue")
+    if err:
+        return Response({"detail": err}, status=status.HTTP_400_BAD_REQUEST)
+
+    expense, err = _parse_decimal(request.data.get("expense_ngn", 0), "Fuel / Expenses")
+    if err:
+        return Response({"detail": err}, status=status.HTTP_400_BAD_REQUEST)
+
+    custom_data, cerr = _parse_custom_data(company, request.data.get("custom_data"))
+    if cerr:
+        return Response({"detail": cerr}, status=status.HTTP_400_BAD_REQUEST)
+
+    log_date = _parse_date(request.data.get("log_date")) or timezone.localdate()
+    auto_approve_raw = request.data.get("auto_approve", True)
+    auto_approve = auto_approve_raw in (True, "true", "True", "1", 1)
+
+    log = DailyLog.objects.create(
+        company=company,
+        driver=driver,
+        truck=truck,
+        title=title[:140],
+        log_date=log_date,
+        revenue_ngn=revenue,
+        expense_ngn=expense,
+        notes=notes,
+        custom_data=custom_data,
+        status="APPROVED" if auto_approve else "PENDING",
+        logged_by_admin=request.admin_user,
+        reviewed_by=request.admin_user if auto_approve else None,
+        reviewed_at=timezone.now() if auto_approve else None,
+    )
+
+    receipt_files = request.FILES.getlist("receipts") if hasattr(request, "FILES") else []
+    for f in receipt_files:
+        LogReceipt.objects.create(log=log, file=f, original_name=(getattr(f, "name", "") or "receipt.jpg")[:180])
+
+    return Response({"log": DailyLogSerializer(log, context={"request": request}).data}, status=status.HTTP_201_CREATED)
 
 
 @api_view(["GET"])
@@ -453,7 +697,13 @@ def driver_login(request):
 @api_view(["GET"])
 @require_driver
 def driver_me(request):
-    return Response({"driver": DriverSerializer(request.driver_user).data})
+    fields = CustomLogField.objects.filter(company=request.company, is_active=True)
+    return Response(
+        {
+            "driver": DriverSerializer(request.driver_user).data,
+            "custom_fields": CustomLogFieldSerializer(fields, many=True).data,
+        }
+    )
 
 
 @api_view(["GET"])
@@ -552,6 +802,10 @@ def _create_single_driver_log(
     if err:
         return None, err, False
 
+    custom_data, cerr = _parse_custom_data(driver.company, payload.get("custom_data"))
+    if cerr:
+        return None, cerr, False
+
     log_date = _parse_date(payload.get("log_date")) or timezone.localdate()
 
     log = DailyLog.objects.create(
@@ -563,6 +817,7 @@ def _create_single_driver_log(
         revenue_ngn=revenue,
         expense_ngn=expense,
         notes=notes,
+        custom_data=custom_data,
         status="PENDING",
         client_offline_id=offline_id,
     )

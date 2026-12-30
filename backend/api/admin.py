@@ -1,6 +1,6 @@
 from django.contrib import admin
 
-from .models import AdminUser, Company, DailyLog, Driver, LogReceipt, Truck
+from .models import AdminUser, Company, CustomLogField, DailyLog, Driver, LogReceipt, Truck
 
 
 class LogReceiptInline(admin.TabularInline):
@@ -47,6 +47,13 @@ class DriverAdmin(admin.ModelAdmin):
 
     def truck_count(self, obj):
         return obj.assigned_trucks.count()
+
+
+@admin.register(CustomLogField)
+class CustomLogFieldAdmin(admin.ModelAdmin):
+    list_display = ("label", "field_key", "field_type", "is_required", "is_active", "company")
+    list_filter = ("field_type", "is_active", "company")
+    search_fields = ("label", "company__company_code")
 
 
 @admin.register(DailyLog)

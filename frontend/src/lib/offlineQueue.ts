@@ -12,6 +12,7 @@ export interface OfflineLogItem {
   revenue_ngn: string;
   expense_ngn: string;
   notes: string;
+  custom_data?: Record<string, string>;
   queued_at: string;
   receipts?: QueuedReceipt[];
 }

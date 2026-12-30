@@ -143,3 +143,68 @@ class FleetApiTests(TestCase):
         )
         self.assertEqual(third.status_code, 403)
         self.assertEqual(third.data["code"], "FREE_TIER_DRIVER_LIMIT")
+
+    def test_custom_fields_and_admin_log_for_nokia_driver(self):
+        reg = self.client.post(
+            "/api/admin/register/",
+            {"company_name": "NokiaFleet", "email": "dad@nokiafleet.ng", "pin": "1234"},
+            format="json",
+        )
+        token = reg.data["token"]
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {token}")
+
+        # Add truck + add Nokia driver directly from admin portal
+        t_res = self.client.post("/api/admin/trucks/", {"plate_number": "KJA-999-ZZ"}, format="json")
+        truck_id = t_res.data["created"][0]["id"]
+
+        d_res = self.client.post(
+            "/api/admin/drivers/",
+            {"full_name": "Baba Tunde", "phone": "08055556666", "truck_id": truck_id},
+            format="json",
+        )
+        self.assertEqual(d_res.status_code, 201)
+        driver_id = d_res.data["driver"]["id"]
+
+        # Admin adds a required custom field "Load / Cargo"
+        cf_res = self.client.post(
+            "/api/admin/custom-fields/",
+            {"label": "Load / Cargo", "field_type": "text", "is_required": True},
+            format="json",
+        )
+        self.assertEqual(cf_res.status_code, 201)
+        field_key = cf_res.data["custom_field"]["field_key"]
+
+        # Missing required custom field -> 400
+        missing_cf = self.client.post(
+            "/api/admin/logs/create-for-driver/",
+            {
+                "driver_id": driver_id,
+                "truck_id": truck_id,
+                "title": "Ibadan Cement Run",
+                "revenue_ngn": "180000",
+                "expense_ngn": "40000",
+                "notes": "Called in from Ore junction",
+            },
+            format="json",
+        )
+        self.assertEqual(missing_cf.status_code, 400)
+
+        # With required custom field + auto_approve=True -> 201 APPROVED
+        ok_res = self.client.post(
+            "/api/admin/logs/create-for-driver/",
+            {
+                "driver_id": driver_id,
+                "truck_id": truck_id,
+                "title": "Ibadan Cement Run",
+                "revenue_ngn": "180000",
+                "expense_ngn": "40000",
+                "notes": "Called in from Ore junction",
+                "custom_data": {field_key: "600 bags Dangote cement"},
+                "auto_approve": True,
+            },
+            format="json",
+        )
+        self.assertEqual(ok_res.status_code, 201)
+        self.assertEqual(ok_res.data["log"]["status"], "APPROVED")
+        self.assertEqual(ok_res.data["log"]["custom_data"]["Load / Cargo"], "600 bags Dangote cement")
+        self.assertEqual(ok_res.data["log"]["logged_by_admin_email"], "dad@nokiafleet.ng")

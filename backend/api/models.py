@@ -35,6 +35,12 @@ LOG_STATUS_CHOICES = [
     ("REJECTED", "Rejected"),
 ]
 
+CUSTOM_FIELD_TYPE_CHOICES = [
+    ("text", "Text"),
+    ("number", "Number"),
+    ("boolean", "Yes / No"),
+]
+
 
 class Company(models.Model):
     name = models.CharField(max_length=150)
@@ -139,9 +145,17 @@ class DailyLog(models.Model):
     expense_ngn = models.DecimalField(max_digits=12, decimal_places=2, default=Decimal("0.00"))
     net_profit_ngn = models.DecimalField(max_digits=12, decimal_places=2, default=Decimal("0.00"))
     notes = models.TextField(blank=True, default="")
+    custom_data = models.JSONField(default=dict, blank=True)
     status = models.CharField(max_length=16, choices=LOG_STATUS_CHOICES, default="PENDING", db_index=True)
     rejection_reason = models.TextField(blank=True, default="")
     client_offline_id = models.CharField(max_length=80, blank=True, null=True, unique=True)
+    logged_by_admin = models.ForeignKey(
+        AdminUser,
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+        related_name="submitted_logs",
+    )
     reviewed_by = models.ForeignKey(
         AdminUser,
         on_delete=models.SET_NULL,
@@ -163,6 +177,24 @@ class DailyLog(models.Model):
     def __str__(self):
         label = self.title or self.truck.plate_number
         return f"{label} | {self.log_date} | {self.status}"
+
+
+class CustomLogField(models.Model):
+    company = models.ForeignKey(Company, on_delete=models.CASCADE, related_name="custom_fields")
+    label = models.CharField(max_length=80)
+    field_key = models.CharField(max_length=80)
+    field_type = models.CharField(max_length=16, choices=CUSTOM_FIELD_TYPE_CHOICES, default="text")
+    is_required = models.BooleanField(default=False)
+    is_active = models.BooleanField(default=True)
+    sort_order = models.PositiveIntegerField(default=0)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        unique_together = ("company", "field_key")
+        ordering = ["sort_order", "id"]
+
+    def __str__(self):
+        return f"{self.label} ({self.company.company_code})"
 
 
 class LogReceipt(models.Model):

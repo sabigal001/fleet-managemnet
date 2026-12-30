@@ -1,6 +1,6 @@
 from rest_framework import serializers
 
-from .models import AdminUser, Company, DailyLog, Driver, LogReceipt, Truck
+from .models import AdminUser, Company, CustomLogField, DailyLog, Driver, LogReceipt, Truck
 
 
 class CompanySerializer(serializers.ModelSerializer):
@@ -92,12 +92,28 @@ class LogReceiptSerializer(serializers.ModelSerializer):
         return obj.file.url
 
 
+class CustomLogFieldSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = CustomLogField
+        fields = [
+            "id",
+            "label",
+            "field_key",
+            "field_type",
+            "is_required",
+            "is_active",
+            "sort_order",
+            "created_at",
+        ]
+
+
 class DailyLogSerializer(serializers.ModelSerializer):
     driver_name = serializers.CharField(source="driver.full_name", read_only=True)
     driver_phone = serializers.CharField(source="driver.phone", read_only=True)
     plate_number = serializers.CharField(source="truck.plate_number", read_only=True)
     truck_color = serializers.CharField(source="truck.color", read_only=True)
     receipts = LogReceiptSerializer(many=True, read_only=True)
+    logged_by_admin_email = serializers.SerializerMethodField()
 
     class Meta:
         model = DailyLog
@@ -115,10 +131,16 @@ class DailyLogSerializer(serializers.ModelSerializer):
             "expense_ngn",
             "net_profit_ngn",
             "notes",
+            "custom_data",
             "status",
             "rejection_reason",
             "client_offline_id",
+            "logged_by_admin",
+            "logged_by_admin_email",
             "receipts",
             "reviewed_at",
             "created_at",
         ]
+
+    def get_logged_by_admin_email(self, obj):
+        return obj.logged_by_admin.email if obj.logged_by_admin else None
