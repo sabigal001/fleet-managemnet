@@ -105,6 +105,9 @@ def generate_fleet_pdf(company, logs, summary: dict, date_label: str) -> bytes:
         if log.truck.color:
             plate = f"{plate}\n({log.truck.color})"
         title_text = (log.title or "").strip()
+        route_str = ""
+        if getattr(log, "origin", "") or getattr(log, "destination", ""):
+            route_str = f"\n{log.origin or '?'} -> {log.destination or '?'}"
         notes_short = (log.notes or "-")[:42]
         custom_bits = []
         if getattr(log, "custom_data", None):
@@ -113,7 +116,7 @@ def generate_fleet_pdf(company, logs, summary: dict, date_label: str) -> bytes:
         custom_str = f"\n{', '.join(custom_bits)}" if custom_bits else ""
         rcpt_count = log.receipts.count()
         rcpt_tag = f"\n[{rcpt_count} receipt(s)]" if rcpt_count else ""
-        desc = f"{title_text}\n{notes_short}{custom_str}{rcpt_tag}" if title_text else f"{notes_short}{custom_str}{rcpt_tag}"
+        desc = f"{title_text}{route_str}\n{notes_short}{custom_str}{rcpt_tag}" if title_text else f"{route_str.lstrip()}\n{notes_short}{custom_str}{rcpt_tag}"
         table_rows.append(
             [
                 log.log_date.strftime("%Y-%m-%d"),

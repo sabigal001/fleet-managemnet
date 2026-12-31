@@ -513,6 +513,13 @@ def admin_create_log_for_driver(request):
     if not title:
         return Response({"detail": "Trip / Log title is required."}, status=status.HTTP_400_BAD_REQUEST)
 
+    origin = (request.data.get("origin") or "").strip()
+    destination = (request.data.get("destination") or "").strip()
+    if not origin:
+        return Response({"detail": "Origin is required."}, status=status.HTTP_400_BAD_REQUEST)
+    if not destination:
+        return Response({"detail": "Destination is required."}, status=status.HTTP_400_BAD_REQUEST)
+
     notes = (request.data.get("notes") or "").strip()
     if len(notes) < 3:
         return Response({"detail": "Notes are required (at least 3 characters)."}, status=status.HTTP_400_BAD_REQUEST)
@@ -538,6 +545,8 @@ def admin_create_log_for_driver(request):
         driver=driver,
         truck=truck,
         title=title[:140],
+        origin=origin[:120],
+        destination=destination[:120],
         log_date=log_date,
         revenue_ngn=revenue,
         expense_ngn=expense,
@@ -790,6 +799,13 @@ def _create_single_driver_log(
     if not title:
         return None, "Log title is required (e.g. Lagos to Ibadan Trip).", False
 
+    origin = (payload.get("origin") or "").strip()
+    destination = (payload.get("destination") or "").strip()
+    if not origin:
+        return None, "Origin is required.", False
+    if not destination:
+        return None, "Destination is required.", False
+
     notes = (payload.get("notes") or "").strip()
     if len(notes) < 3:
         return None, "Notes are required — describe the route, fuel stop, or expenses.", False
@@ -813,6 +829,8 @@ def _create_single_driver_log(
         driver=driver,
         truck=truck,
         title=title[:140],
+        origin=origin[:120],
+        destination=destination[:120],
         log_date=log_date,
         revenue_ngn=revenue,
         expense_ngn=expense,

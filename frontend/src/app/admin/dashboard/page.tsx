@@ -68,6 +68,8 @@ interface LogItem {
   plate_number: string;
   truck_color: string | null;
   title: string;
+  origin?: string;
+  destination?: string;
   log_date: string;
   revenue_ngn: string;
   expense_ngn: string;
@@ -94,7 +96,6 @@ const PRESET_FIELDS: { label: string; field_type: "text" | "number" | "boolean";
   { label: "Load / Cargo", field_type: "text", is_required: false },
   { label: "Waybill Number", field_type: "text", is_required: false },
   { label: "Diesel (Litres)", field_type: "number", is_required: false },
-  { label: "Origin → Destination", field_type: "text", is_required: false },
   { label: "Road / Toll Expenses", field_type: "number", is_required: false },
 ];
 
@@ -157,6 +158,8 @@ export default function AdminDashboardPage() {
   const [lfDriverId, setLfDriverId] = useState("");
   const [lfTruckId, setLfTruckId] = useState("");
   const [lfTitle, setLfTitle] = useState("");
+  const [lfOrigin, setLfOrigin] = useState("");
+  const [lfDestination, setLfDestination] = useState("");
   const [lfDate, setLfDate] = useState(() => new Date().toISOString().slice(0, 10));
   const [lfRevenue, setLfRevenue] = useState("");
   const [lfExpense, setLfExpense] = useState("");
@@ -304,6 +307,8 @@ export default function AdminDashboardPage() {
     const defaultTruck = drv.assigned_trucks?.[0]?.id || trucks[0]?.id;
     setLfTruckId(defaultTruck ? String(defaultTruck) : "");
     setLfTitle("");
+    setLfOrigin("");
+    setLfDestination("");
     setLfDate(new Date().toISOString().slice(0, 10));
     setLfRevenue("");
     setLfExpense("");
@@ -347,6 +352,8 @@ export default function AdminDashboardPage() {
       fd.append("driver_id", lfDriverId);
       fd.append("truck_id", lfTruckId);
       fd.append("title", lfTitle.trim());
+      fd.append("origin", lfOrigin.trim());
+      fd.append("destination", lfDestination.trim());
       fd.append("log_date", lfDate);
       fd.append("revenue_ngn", lfRevenue);
       fd.append("expense_ngn", lfExpense || "0");
@@ -500,6 +507,11 @@ export default function AdminDashboardPage() {
             )}
           </div>
           {log.title && <h3 className="text-base font-bold text-white">{log.title}</h3>}
+          {(log.origin || log.destination) && (
+            <p className="text-xs font-semibold text-emerald-400">
+              {log.origin || "?"} → {log.destination || "?"}
+            </p>
+          )}
           <p className="text-xs text-slate-300">
             Driver: <strong className="text-white">{log.driver_name}</strong> ({log.driver_phone})
           </p>
@@ -1012,7 +1024,7 @@ export default function AdminDashboardPage() {
               <div>
                 <h2 className="text-sm font-bold text-white">Customize Driver Log Form</h2>
                 <p className="text-xs text-slate-400 mt-1">
-                  Every log already includes <strong>Title, Date, Revenue, Fuel/Expenses, Notes &amp; Receipts</strong>. Add extra fields below if you want drivers (and your call-in form) to capture more details.
+                  Every log already includes <strong>Title, Origin, Destination, Date, Revenue, Fuel/Expenses, Notes &amp; Receipts</strong>. Add extra fields below if you want drivers (and your call-in form) to capture more details.
                 </p>
               </div>
 
@@ -1228,6 +1240,31 @@ export default function AdminDashboardPage() {
                     max={new Date().toISOString().slice(0, 10)}
                     onChange={(e) => setLfDate(e.target.value)}
                     className="w-full px-3.5 py-2.5 rounded-xl bg-black border border-slate-700 font-mono text-xs text-white"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-300 mb-1">Origin *</label>
+                  <input
+                    type="text"
+                    required
+                    value={lfOrigin}
+                    onChange={(e) => setLfOrigin(e.target.value)}
+                    placeholder="e.g. Lagos"
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-black border border-slate-700 text-xs text-white"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-300 mb-1">Destination *</label>
+                  <input
+                    type="text"
+                    required
+                    value={lfDestination}
+                    onChange={(e) => setLfDestination(e.target.value)}
+                    placeholder="e.g. Ibadan"
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-black border border-slate-700 text-xs text-white"
                   />
                 </div>
               </div>

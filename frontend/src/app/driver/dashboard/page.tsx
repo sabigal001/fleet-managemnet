@@ -53,6 +53,8 @@ interface DriverLog {
   plate_number: string;
   truck_color: string | null;
   title: string;
+  origin?: string;
+  destination?: string;
   log_date: string;
   revenue_ngn: string;
   expense_ngn: string;
@@ -86,6 +88,8 @@ export default function DriverDashboardPage() {
   const [customFields, setCustomFields] = useState<CustomFieldDef[]>([]);
   const [customValues, setCustomValues] = useState<Record<string, string>>({});
   const [title, setTitle] = useState("");
+  const [origin, setOrigin] = useState("");
+  const [destination, setDestination] = useState("");
   const [logDate, setLogDate] = useState(() => new Date().toISOString().slice(0, 10));
   const [revenue, setRevenue] = useState("");
   const [expense, setExpense] = useState("");
@@ -164,6 +168,8 @@ export default function DriverDashboardPage() {
         fd.append("client_offline_id", item.client_offline_id);
         if (item.truck_id) fd.append("truck_id", String(item.truck_id));
         fd.append("title", item.title || "Offline Log");
+        fd.append("origin", item.origin || "");
+        fd.append("destination", item.destination || "");
         fd.append("log_date", item.log_date);
         fd.append("revenue_ngn", item.revenue_ngn);
         fd.append("expense_ngn", item.expense_ngn);
@@ -248,6 +254,8 @@ export default function DriverDashboardPage() {
 
   const clearForm = () => {
     setTitle("");
+    setOrigin("");
+    setDestination("");
     setLogDate(new Date().toISOString().slice(0, 10));
     setRevenue("");
     setExpense("");
@@ -263,6 +271,10 @@ export default function DriverDashboardPage() {
 
     if (!title.trim()) {
       setBanner({ text: "Please enter a short Trip / Log Title.", tone: "err" });
+      return;
+    }
+    if (!origin.trim() || !destination.trim()) {
+      setBanner({ text: "Please enter both Origin and Destination.", tone: "err" });
       return;
     }
     if (notes.trim().length < 3) {
@@ -297,6 +309,8 @@ export default function DriverDashboardPage() {
         client_offline_id: offlineId,
         truck_id: selectedTruckId ?? undefined,
         title: title.trim(),
+        origin: origin.trim(),
+        destination: destination.trim(),
         log_date: logDate,
         revenue_ngn: String(revNum),
         expense_ngn: String(expNum),
@@ -324,6 +338,8 @@ export default function DriverDashboardPage() {
       fd.append("client_offline_id", offlineId);
       if (selectedTruckId) fd.append("truck_id", String(selectedTruckId));
       fd.append("title", title.trim());
+      fd.append("origin", origin.trim());
+      fd.append("destination", destination.trim());
       fd.append("log_date", logDate);
       fd.append("revenue_ngn", String(revNum));
       fd.append("expense_ngn", String(expNum));
@@ -456,6 +472,38 @@ export default function DriverDashboardPage() {
               placeholder="e.g. Lagos to Ibadan Cement Drop"
               className="w-full px-4 py-3.5 rounded-xl bg-black border border-slate-700 text-sm text-white placeholder:text-slate-600 focus:border-emerald-500 focus:outline-none"
             />
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label className="block text-xs font-semibold text-slate-300 mb-1.5">
+                Origin <span className="text-red-400">*</span>
+              </label>
+              <input
+                type="text"
+                required
+                maxLength={120}
+                value={origin}
+                onChange={(e) => setOrigin(e.target.value)}
+                placeholder="e.g. Lagos"
+                className="w-full px-4 py-3.5 rounded-xl bg-black border border-slate-700 text-sm text-white placeholder:text-slate-600 focus:border-emerald-500 focus:outline-none"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-slate-300 mb-1.5">
+                Destination <span className="text-red-400">*</span>
+              </label>
+              <input
+                type="text"
+                required
+                maxLength={120}
+                value={destination}
+                onChange={(e) => setDestination(e.target.value)}
+                placeholder="e.g. Ibadan"
+                className="w-full px-4 py-3.5 rounded-xl bg-black border border-slate-700 text-sm text-white placeholder:text-slate-600 focus:border-emerald-500 focus:outline-none"
+              />
+            </div>
           </div>
 
           <div>
@@ -609,6 +657,11 @@ export default function DriverDashboardPage() {
                 <div className="min-w-0">
                   <StatusBadge status="OFFLINE" />
                   <p className="font-semibold text-white mt-1 truncate">{item.title}</p>
+                  {(item.origin || item.destination) && (
+                    <p className="text-[11px] text-emerald-300 truncate">
+                      {item.origin || "?"} → {item.destination || "?"}
+                    </p>
+                  )}
                   <p className="text-slate-400 font-mono">
                     {item.log_date}
                     {item.receipts?.length ? ` • ${item.receipts.length} receipt(s)` : ""}
@@ -651,6 +704,11 @@ export default function DriverDashboardPage() {
                       )}
                     </div>
                     {log.title && <p className="font-bold text-sm text-white">{log.title}</p>}
+                    {(log.origin || log.destination) && (
+                      <p className="text-xs font-semibold text-emerald-400">
+                        {log.origin || "?"} → {log.destination || "?"}
+                      </p>
+                    )}
                     {log.notes && <p className="text-slate-300">{log.notes}</p>}
                     {log.custom_data && Object.keys(log.custom_data).length > 0 && (
                       <div className="flex flex-wrap gap-1.5 pt-1">

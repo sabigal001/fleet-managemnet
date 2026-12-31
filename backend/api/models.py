@@ -140,6 +140,8 @@ class DailyLog(models.Model):
     driver = models.ForeignKey(Driver, on_delete=models.CASCADE, related_name="logs")
     truck = models.ForeignKey(Truck, on_delete=models.CASCADE, related_name="logs")
     title = models.CharField(max_length=140, blank=True, default="")
+    origin = models.CharField(max_length=120, blank=True, default="")
+    destination = models.CharField(max_length=120, blank=True, default="")
     log_date = models.DateField(default=timezone.localdate, db_index=True)
     revenue_ngn = models.DecimalField(max_digits=12, decimal_places=2, default=Decimal("0.00"))
     expense_ngn = models.DecimalField(max_digits=12, decimal_places=2, default=Decimal("0.00"))

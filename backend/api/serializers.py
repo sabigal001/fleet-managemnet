@@ -126,6 +126,8 @@ class DailyLogSerializer(serializers.ModelSerializer):
             "plate_number",
             "truck_color",
             "title",
+            "origin",
+            "destination",
             "log_date",
             "revenue_ngn",
             "expense_ngn",

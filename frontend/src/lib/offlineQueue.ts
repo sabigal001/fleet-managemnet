@@ -8,6 +8,8 @@ export interface OfflineLogItem {
   client_offline_id: string;
   truck_id?: number;
   title: string;
+  origin: string;
+  destination: string;
   log_date: string;
   revenue_ngn: string;
   expense_ngn: string;
