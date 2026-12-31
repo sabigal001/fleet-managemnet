@@ -1,0 +1,19 @@
+# FleetLog
+
+> Low-data, offline-first commercial truck fleet management and daily driver revenue/expense logging PWA built for haulage businesses.
+
+## Summary
+FleetLog replaces paper truck logbooks with a fast Progressive Web App designed for both fleet owners/admins and drivers on low-end Android phones and weak 3G networks. Drivers claim their assigned truck once, submit daily revenue, fuel, expenses, origin/destination, notes, and receipts (with automatic offline queueing and sync), while admins review/approve logs, view net profit auto-calculations, manage custom driver form fields, and export clean PDF financial reports.
+
+## Primary URLs
+- [Home](https://fleet-management-gamma.vercel.app/): Overview of FleetLog, 3-step workflow, and Admin/Driver entry points.
+- [Pricing Plans](https://fleet-management-gamma.vercel.app/pricing): Free (2 trucks, 2 drivers), Pro (₦50,000 — 15 trucks, 10 drivers), and Max (₦150,000 — unlimited vehicles & drivers).
+- [Fleet Admin Sign Up](https://fleet-management-gamma.vercel.app/admin/register): Register a company, get a unique Company ID, and index trucks.
+- [Fleet Admin Login](https://fleet-management-gamma.vercel.app/admin/login): Review logs, approve/reject, view auto-calculated net profit, and export PDF reports.
+- [Driver Sign Up](https://fleet-management-gamma.vercel.app/driver/register): Join with a Company ID and 4-digit passcode.
+- [Driver Login](https://fleet-management-gamma.vercel.app/driver/login): Submit daily activity logs even offline.
+
+## Technical Details
+- Frontend: Next.js 15 (App Router), TypeScript, Tailwind CSS, PWA Service Worker & IndexedDB/localStorage offline queue.
+- Backend: Django 5 + Django REST Framework + PyJWT + ReportLab PDF generation.
+- Private dashboard routes excluded from indexing: `/admin/dashboard`, `/driver/dashboard`, `/driver/claim-truck`.
